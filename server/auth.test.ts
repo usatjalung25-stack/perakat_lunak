@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   LoginRateLimiter,
   hashPassword,
+  setRuntimeSessionSecret,
   signSessionToken,
   verifyPassword,
   verifySessionToken,
@@ -47,7 +49,10 @@ test('LoginRateLimiter blocks brute force after threshold and resets cleanly', (
   assert.equal(limiter.isBlocked(key, t0 + 74_000).blocked, false);
 });
 
-test('Session tokens sign, verify, and reject tampered payloads', () => {
+test('Session tokens sign, verify without expiry, and reject tampered payloads', () => {
+  const secret = 'test-shared-secret-key-0123456789';
+  setRuntimeSessionSecret(secret);
+
   const token = signSessionToken({
     userId: 'u-admin',
     username: 'ADmin28',
@@ -58,7 +63,17 @@ test('Session tokens sign, verify, and reject tampered payloads', () => {
   assert.equal(payload.userId, 'u-admin');
   assert.equal(payload.role, 'admin');
 
+  // Even a past exp timestamp (exp = 1) remains valid unless signature is tampered
+  const oldData = Buffer.from(
+    JSON.stringify({ userId: 'u-admin', username: 'ADmin28', role: 'admin', exp: 1 }),
+  ).toString('base64url');
+  const oldSig = crypto.createHmac('sha256', secret).update(oldData).digest('base64url');
+  const oldPayload = verifySessionToken(`${oldData}.${oldSig}`);
+  assert.ok(oldPayload);
+  assert.equal(oldPayload.userId, 'u-admin');
+
   const [data, sig] = token.split('.');
   const tampered = `${data}x.${sig}`;
   assert.equal(verifySessionToken(tampered), null);
 });
+

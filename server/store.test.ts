@@ -190,9 +190,11 @@ test('Express API app handles health, branding, login, and admin operations end-
     assert.equal(authSessionRes.status, 200);
     const authSessionJson = (await authSessionRes.json()) as {
       authenticated: boolean;
+      token?: string;
       user: { username: string };
     };
     assert.equal(authSessionJson.authenticated, true);
+    assert.ok(authSessionJson.token);
     assert.equal(authSessionJson.user.username, 'ADmin28');
 
     const meRes = await fetch(`${baseUrl}/api/auth/me`, {

@@ -13,7 +13,6 @@ export default function App() {
   const [checkingSession, setCheckingSession] = useState(true);
   const [branding, setBranding] = useState<PortalBranding>(DEFAULT_BRANDING);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
-  const [sessionNotice, setSessionNotice] = useState('');
 
   const refreshBranding = useCallback(async () => {
     try {
@@ -34,10 +33,11 @@ export default function App() {
     let cancelled = false;
     async function restoreSession() {
       try {
-        const res = await apiRequest<{ authenticated: boolean; user: PublicUser | null }>(
+        const res = await apiRequest<{ authenticated: boolean; token?: string; user: PublicUser | null }>(
           '/api/auth/session',
         );
         if (!cancelled && res.authenticated && res.user) {
+          if (res.token) setAuthToken(res.token);
           setUser(res.user);
         }
       } catch {
@@ -67,20 +67,15 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const onUnauthorized = (ev: Event) => {
-      const customEv = ev as CustomEvent<{ message?: string }>;
+    const onUnauthorized = () => {
       setAuthToken(null);
       setUser(null);
-      setSessionNotice(
-        customEv.detail?.message || 'Sesi masuk Anda telah berakhir. Silakan masuk kembali.',
-      );
     };
     window.addEventListener('siakad-unauthorized', onUnauthorized);
     return () => window.removeEventListener('siakad-unauthorized', onUnauthorized);
   }, []);
 
   function handleAuthenticated(nextUser: PublicUser) {
-    setSessionNotice('');
     setUser(nextUser);
   }
 
@@ -91,11 +86,10 @@ export default function App() {
       // Ignore network errors on logout
     }
     setAuthToken(null);
-    setSessionNotice('');
     setUser(null);
   }
 
-  let content = <LoginPortal onAuthenticated={handleAuthenticated} sessionNotice={sessionNotice} />;
+  let content = <LoginPortal onAuthenticated={handleAuthenticated} />;
   if (checkingSession) {
     content = (
       <div className="min-h-screen bg-[#F4F6F9] flex items-center justify-center p-6">

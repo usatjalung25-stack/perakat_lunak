@@ -20,10 +20,9 @@ interface LoginResponse {
 
 interface LoginPortalProps {
   onAuthenticated: (user: PublicUser) => void;
-  sessionNotice?: string;
 }
 
-export function LoginPortal({ onAuthenticated, sessionNotice }: LoginPortalProps) {
+export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
   const { branding } = useBranding();
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -192,16 +191,12 @@ export function LoginPortal({ onAuthenticated, sessionNotice }: LoginPortalProps
               <Lock className="w-5 h-5 text-[var(--brand-primary,#1D4ED8)] shrink-0" aria-hidden="true" />
             </div>
 
-            {(error || sessionNotice) && (
+            {error && (
               <div
                 role="alert"
-                className={`mb-4 p-3 rounded-md border text-xs ${
-                  error
-                    ? 'bg-red-50 border-red-200 text-red-800'
-                    : 'bg-amber-50 border-amber-200 text-amber-900'
-                }`}
+                className="mb-4 p-3 rounded-md border text-xs bg-red-50 border-red-200 text-red-800"
               >
-                {error || sessionNotice}
+                {error}
               </div>
             )}
 

@@ -3,11 +3,11 @@ import type { NextFunction, Request, Response } from 'express';
 import type { UserRole } from '../src/shared/types.ts';
 
 export const SESSION_COOKIE_NAME = 'siakad_session';
-export const SESSION_DURATION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+export const SESSION_DURATION_MS = 10 * 365 * 24 * 60 * 60 * 1000; // Persistent session (no expiry)
 
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 let runtimeSharedSecret: string | null = null;
-let serverlessFallbackSecret: string | null = null;
+let runtimeEnvSecret: string | null = null;
 
 export function setRuntimeSessionSecret(secret: string | null): void {
   if (secret && secret.length >= 16) {
@@ -15,14 +15,8 @@ export function setRuntimeSessionSecret(secret: string | null): void {
   }
 }
 
-function getServerlessConsistentSecret(): string | null {
-  const isServerless = Boolean(
-    process.env.VERCEL === '1' ||
-      process.env.VERCEL_ENV ||
-      process.env.AWS_LAMBDA_FUNCTION_NAME,
-  );
-  if (!isServerless) return null;
-  if (serverlessFallbackSecret) return serverlessFallbackSecret;
+function getConsistentRuntimeSecret(): string | null {
+  if (runtimeEnvSecret) return runtimeEnvSecret;
 
   const runtimeMaterial = [
     process.env.VERCEL_PROJECT_ID,
@@ -30,16 +24,17 @@ function getServerlessConsistentSecret(): string | null {
     process.env.VERCEL_GIT_REPO_ID,
     process.env.ADMIN_PASSCODE,
     process.env.GEMINI_API_KEY,
+    process.env.APP_URL,
   ]
     .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
     .join('|');
 
   if (!runtimeMaterial) return null;
-  serverlessFallbackSecret = crypto
-    .createHmac('sha256', 'siakad-vercel-session-v1')
+  runtimeEnvSecret = crypto
+    .createHmac('sha256', 'siakad-runtime-session-v1')
     .update(runtimeMaterial)
     .digest('hex');
-  return serverlessFallbackSecret;
+  return runtimeEnvSecret;
 }
 
 function getSessionSecret(): string {
@@ -49,7 +44,7 @@ function getSessionSecret(): string {
   if (runtimeSharedSecret) {
     return runtimeSharedSecret;
   }
-  return getServerlessConsistentSecret() || EPHEMERAL_SECRET;
+  return getConsistentRuntimeSecret() || EPHEMERAL_SECRET;
 }
 
 export function hashPassword(password: string): string {
@@ -109,8 +104,7 @@ export function verifySessionToken(token: string): SessionTokenPayload | null {
 
   try {
     const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8')) as SessionTokenPayload;
-    if (!parsed.userId || !parsed.role || typeof parsed.exp !== 'number') return null;
-    if (Date.now() > parsed.exp) return null;
+    if (!parsed.userId || !parsed.role) return null;
     return parsed;
   } catch {
     return null;
@@ -225,7 +219,8 @@ export function requireAuth(...allowedRoles: UserRole[]) {
 
     const payload = verifySessionToken(token);
     if (!payload) {
-      res.status(401).json({ error: 'Sesi telah kedaluwarsa atau tidak valid.' });
+      clearSessionCookie(req, res);
+      res.status(401).json({ error: 'Silakan masuk ke portal terlebih dahulu.' });
       return;
     }
     if (allowedRoles.length > 0 && !allowedRoles.includes(payload.role)) {

@@ -61,22 +61,40 @@ export async function apiRequest<T>(
       url.includes('/api/auth/session') ||
       url.includes('/api/auth/logout');
     if (res.status === 401 && !isAuthProbe) {
+      let recoveredToken: string | null = null;
       let stillAuthenticated = false;
       try {
         const probeRes = await fetch('/api/auth/session', { credentials: 'include' });
         if (probeRes.ok) {
-          const probeJson = (await probeRes.json()) as { authenticated?: boolean };
+          const probeJson = (await probeRes.json()) as {
+            authenticated?: boolean;
+            token?: string;
+          };
           stillAuthenticated = Boolean(probeJson.authenticated);
+          recoveredToken = probeJson.token ?? null;
         }
       } catch {
         stillAuthenticated = false;
       }
+
+      if (stillAuthenticated && recoveredToken) {
+        authToken = recoveredToken;
+        headers.set('Authorization', `Bearer ${recoveredToken}`);
+        const retryRes = await fetch(url, {
+          credentials: 'include',
+          ...options,
+          headers,
+        });
+        if (retryRes.ok) {
+          const retryText = await retryRes.text();
+          return (retryText ? JSON.parse(retryText) : {}) as T;
+        }
+      }
+
       if (!stillAuthenticated) {
         authToken = null;
         if (typeof window !== 'undefined') {
-          window.dispatchEvent(
-            new CustomEvent('siakad-unauthorized', { detail: { message: errMsg } }),
-          );
+          window.dispatchEvent(new CustomEvent('siakad-unauthorized'));
         }
       }
     }

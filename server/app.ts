@@ -302,7 +302,13 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    res.json({ authenticated: true, user: toPublicUser(db, user) });
+    const freshToken = signSessionToken({
+      userId: user.id,
+      username: user.username,
+      role: user.role,
+    });
+    setSessionCookie(req, res, freshToken);
+    res.json({ authenticated: true, token: freshToken, user: toPublicUser(db, user) });
   });
 
   // Current user profile
