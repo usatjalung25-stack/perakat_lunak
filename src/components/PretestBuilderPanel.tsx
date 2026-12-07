@@ -34,6 +34,7 @@ export function PretestBuilderPanel({
     mimeType: string;
     base64: string;
   } | null>(null);
+  const [materialUploadProgress, setMaterialUploadProgress] = useState(0);
   const [questionCount, setQuestionCount] = useState('5');
   const [generating, setGenerating] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -42,12 +43,18 @@ export function PretestBuilderPanel({
     const file = e.target.files?.[0];
     if (!file) {
       setMaterialFile(null);
+      setMaterialUploadProgress(0);
       return;
     }
     try {
-      const loaded = await readFileAsBase64(file, 4 * 1024 * 1024);
+      setMaterialUploadProgress(5);
+      const loaded = await readFileAsBase64(file, 4 * 1024 * 1024, {
+        allowedExtensions: ['.pdf', '.txt', '.md', '.csv', '.docx', '.png', '.jpg', '.jpeg', '.webp'],
+        onProgress: (pct) => setMaterialUploadProgress(pct),
+      });
       setMaterialFile(loaded);
     } catch (err) {
+      setMaterialUploadProgress(0);
       onError(err instanceof Error ? err.message : 'Gagal membaca file materi.');
     }
   }
@@ -171,7 +178,7 @@ export function PretestBuilderPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
-                <Sparkles className="w-4 h-4 text-[var(--brand-primary,#1D4ED8)]" aria-hidden="true" />
+                <Sparkles className="w-4 h-4 text-[var(--brand-primary,#0F2A4A)]" aria-hidden="true" />
                 <span>Otomatis Buat Soal dari File Materi</span>
               </div>
               <p className="text-xs text-slate-600 mt-0.5">
@@ -214,13 +221,28 @@ export function PretestBuilderPanel({
                 type="button"
                 disabled={generating || !materialFile}
                 onClick={handleGenerateFromMaterial}
-                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-xs font-semibold rounded-md disabled:opacity-50"
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-xs font-semibold rounded-md disabled:opacity-50"
               >
                 <FileUp className="w-4 h-4" aria-hidden="true" />
                 <span>{generating ? 'Memproses Materi...' : 'Jadikan Soal Otomatis'}</span>
               </button>
             </div>
           </div>
+
+          {materialUploadProgress > 0 && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px] text-slate-600 font-mono">
+                <span>Progres pembacaan berkas materi</span>
+                <span>{materialUploadProgress}%</span>
+              </div>
+              <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-[var(--brand-primary,#0F2A4A)] transition-all duration-200"
+                  style={{ width: `${materialUploadProgress}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           {materialFile && (
             <div className="text-xs text-emerald-800">
@@ -434,7 +456,7 @@ export function PretestBuilderPanel({
         <button
           type="submit"
           disabled={submitting}
-          className="px-5 py-2.5 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-60"
+          className="px-5 py-2.5 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-60"
         >
           {submitting
             ? 'Mengirim...'

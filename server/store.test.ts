@@ -45,6 +45,7 @@ test('validateAndDecodeUpload blocks dangerous extensions and active SVG scripts
 
   assert.throws(() => validateAndDecodeUpload('evil.html', validPng), /tidak diizinkan/);
   assert.throws(() => validateAndDecodeUpload('evil.js', validPng), /tidak diizinkan/);
+  assert.throws(() => validateAndDecodeUpload('unknown.xyz', validPng), /tidak diizinkan/);
 
   const xssSvg = Buffer.from('<svg><script>alert(1)</script></svg>').toString('base64');
   assert.throws(() => validateAndDecodeUpload('bad.svg', xssSvg), /skrip/);
@@ -197,6 +198,47 @@ test('Express API app handles health, branding, login, and admin operations end-
     assert.ok(authSessionJson.token);
     assert.equal(authSessionJson.user.username, 'ADmin28');
 
+    // Bearer-only /api/auth/session works even if cookies are blocked by an iframe
+    const bearerSessionRes = await fetch(`${baseUrl}/api/auth/session`, {
+      headers: { Authorization: `Bearer ${loginJson.token}` },
+    });
+    assert.equal(bearerSessionRes.status, 200);
+    const bearerSessionJson = (await bearerSessionRes.json()) as {
+      authenticated: boolean;
+      user: { username: string };
+    };
+    assert.equal(bearerSessionJson.authenticated, true);
+    assert.equal(bearerSessionJson.user.username, 'ADmin28');
+
+    // Admin can customize hero background image, page background color, and hero description
+    const svgBg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"></svg>').toString(
+      'base64',
+    );
+    const appRes = await fetch(`${baseUrl}/api/admin/settings/appearance`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${loginJson.token}`,
+      },
+      body: JSON.stringify({
+        heroDescription: 'Deskripsi Latar Kustom',
+        pageBackgroundColor: '#EEF2FF',
+        heroBgName: 'campus-custom.svg',
+        heroBgBase64: `data:image/svg+xml;base64,${svgBg}`,
+      }),
+    });
+    assert.equal(appRes.status, 200);
+    const appJson = (await appRes.json()) as {
+      branding: { heroDescription: string; pageBackgroundColor: string; heroBackgroundUrl: string };
+    };
+    assert.equal(appJson.branding.heroDescription, 'Deskripsi Latar Kustom');
+    assert.equal(appJson.branding.pageBackgroundColor, '#EEF2FF');
+    assert.ok(appJson.branding.heroBackgroundUrl.startsWith('/api/public/background/'));
+
+    const bgImgRes = await fetch(`${baseUrl}${appJson.branding.heroBackgroundUrl}`);
+    assert.equal(bgImgRes.status, 200);
+    assert.ok((bgImgRes.headers.get('content-type') ?? '').includes('image/svg+xml'));
+
     const meRes = await fetch(`${baseUrl}/api/auth/me`, {
       headers: { Cookie: cookiePair },
     });
@@ -346,5 +388,215 @@ test('getPersistenceMode prioritizes valid postgres URL and ignores placeholder/
     else process.env.KV_REST_API_TOKEN = prevKvTok;
     if (prevVercel === undefined) delete process.env.VERCEL;
     else process.env.VERCEL = prevVercel;
+  }
+});
+
+test('Security hardening: RBAC, private leave attachments, parent notifications, forgot-password, and check-in time evaluation', async () => {
+  const prevDataDir = process.env.SIAKAD_DATA_DIR;
+  const prevUrl = process.env.KV_REST_API_URL;
+  const prevToken = process.env.KV_REST_API_TOKEN;
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'siakad-sec-test-'));
+
+  delete process.env.KV_REST_API_URL;
+  delete process.env.KV_REST_API_TOKEN;
+  process.env.SIAKAD_DATA_DIR = tempDir;
+  resetStoreCacheForTests();
+
+  const app = createApiApp();
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Admin login & seed Class, Teacher, Schedule, Student + Parent
+    const admLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'ADmin28', password: '281099' }),
+    });
+    const { token: adminToken } = (await admLogin.json()) as { token: string };
+    const adminHdr = { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` };
+
+    const clsRes = await fetch(`${baseUrl}/api/admin/classes`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({ name: 'XI TJKT 1' }),
+    });
+    const { classroom } = (await clsRes.json()) as { classroom: { id: string } };
+
+    const tchRes = await fetch(`${baseUrl}/api/admin/teachers`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({ nip: '19910202', name: '<b>Rina</b> Guru', password: 'password123', isHomeroom: true, isPicketOrBk: true }),
+    });
+    const { teacher } = (await tchRes.json()) as { teacher: { id: string; name: string } };
+    assert.equal(teacher.name, 'Rina Guru'); // XSS tag stripped on server
+
+    const schRes = await fetch(`${baseUrl}/api/admin/schedules`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({
+        classId: classroom.id,
+        teacherId: teacher.id,
+        subject: 'Jaringan Dasar',
+        dayOfWeek: 'Senin',
+        timeSlot: '00:01 - 23:59',
+        room: 'Lab 2',
+      }),
+    });
+    const { schedule } = (await schRes.json()) as { schedule: { id: string } };
+
+    await fetch(`${baseUrl}/api/admin/students`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({
+        nis: '20269901',
+        name: 'Andi Siswa',
+        classId: classroom.id,
+        password: 'password123',
+        parentName: 'Ibu Andi',
+        parentUsername: 'wali.andi',
+        parentPassword: 'password123',
+      }),
+    });
+
+    // 2. Student login & RBAC verification (cannot open teacher/admin endpoints)
+    const stuLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: '20269901', password: 'password123' }),
+    });
+    const { token: stuToken } = (await stuLogin.json()) as { token: string };
+    const stuHdr = { 'Content-Type': 'application/json', Authorization: `Bearer ${stuToken}` };
+
+    const stuToTeacher = await fetch(`${baseUrl}/api/teacher/dashboard`, { headers: stuHdr });
+    assert.equal(stuToTeacher.status, 403);
+    const stuToAdmin = await fetch(`${baseUrl}/api/admin/dashboard`, { headers: stuHdr });
+    assert.equal(stuToAdmin.status, 403);
+
+    // 3. Leave attachment uploaded as .png is private — cannot be read via public logo/background endpoints!
+    const fakePng = Buffer.from('private-surat-dokter').toString('base64');
+    const leaveRes = await fetch(`${baseUrl}/api/student/leaves`, {
+      method: 'POST',
+      headers: stuHdr,
+      body: JSON.stringify({
+        category: 'Sakit',
+        durationDays: 3,
+        reason: '<script>xss()</script>Demam tinggi butuh istirahat',
+        attachmentName: 'surat_dokter.png',
+        attachmentBase64: `data:image/png;base64,${fakePng}`,
+      }),
+    });
+    assert.equal(leaveRes.status, 200);
+    const { leave } = (await leaveRes.json()) as { leave: { id: string; attachmentPath: string; reason: string } };
+    assert.equal(leave.reason, 'Demam tinggi butuh istirahat');
+    assert.ok(leave.attachmentPath);
+
+    // Public endpoints MUST reject access to leave attachment
+    const pubLogoLeak = await fetch(`${baseUrl}/api/public/logo/${leave.attachmentPath}`);
+    assert.equal(pubLogoLeak.status, 403);
+    const pubBgLeak = await fetch(`${baseUrl}/api/public/background/${leave.attachmentPath}`);
+    assert.equal(pubBgLeak.status, 403);
+    // Unauthenticated private upload route rejects
+    const anonUploadRes = await fetch(`${baseUrl}/api/uploads/${leave.attachmentPath}`);
+    assert.equal(anonUploadRes.status, 401);
+
+    // Duplicate identical leave within 60s returns 409
+    const dupLeaveRes = await fetch(`${baseUrl}/api/student/leaves`, {
+      method: 'POST',
+      headers: stuHdr,
+      body: JSON.stringify({
+        category: 'Sakit',
+        durationDays: 3,
+        reason: 'Demam tinggi butuh istirahat',
+        attachmentName: 'surat_dokter.png',
+        attachmentBase64: `data:image/png;base64,${fakePng}`,
+      }),
+    });
+    assert.equal(dupLeaveRes.status, 409);
+
+    // 4. Parent receives notification from student leave submission
+    const parLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'wali.andi', password: 'password123' }),
+    });
+    const { token: parToken } = (await parLogin.json()) as { token: string };
+    const parDash = await fetch(`${baseUrl}/api/parent/dashboard`, {
+      headers: { Authorization: `Bearer ${parToken}` },
+    });
+    const parJson = (await parDash.json()) as { notifications: Array<{ title: string }> };
+    assert.ok(parJson.notifications.some((n) => n.title.includes('Pengajuan Sakit Anak')));
+
+    // 5. Teacher opens 30s QR and student checks in (checks radius + server schedule time)
+    const tchLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: '19910202', password: 'password123' }),
+    });
+    const { token: tchToken } = (await tchLogin.json()) as { token: string };
+    const qrOpenRes = await fetch(`${baseUrl}/api/teacher/qr-session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tchToken}` },
+      body: JSON.stringify({ scheduleId: schedule.id }),
+    });
+    const { session } = (await qrOpenRes.json()) as { session: { code: string } };
+
+    const checkinRes = await fetch(`${baseUrl}/api/student/attendance/checkin`, {
+      method: 'POST',
+      headers: stuHdr,
+      body: JSON.stringify({
+        scheduleId: schedule.id,
+        latitude: -7.7872,
+        longitude: 110.4085,
+        qrOrCode: session.code,
+      }),
+    });
+    assert.equal(checkinRes.status, 200);
+    const checkinJson = (await checkinRes.json()) as { serverTime: string; distanceMeters: number };
+    assert.match(checkinJson.serverTime, /^\d{2}:\d{2}$/);
+    assert.equal(checkinJson.distanceMeters, 0);
+
+    // 6. Forgot password flow creates request on Admin dashboard and marks Selesai after reset
+    const forgotRes = await fetch(`${baseUrl}/api/auth/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: '20269901', roleHint: 'Siswa', note: 'Lupa sandi baru' }),
+    });
+    assert.equal(forgotRes.status, 200);
+
+    const admDash = await fetch(`${baseUrl}/api/admin/dashboard`, { headers: adminHdr });
+    const admDashJson = (await admDash.json()) as {
+      users: Array<{ id: string; username: string }>;
+      passwordResetRequests: Array<{ identifier: string; status: string }>;
+    };
+    assert.ok(
+      admDashJson.passwordResetRequests.some((r) => r.identifier === '20269901' && r.status === 'Menunggu'),
+    );
+
+    const stuUserObj = admDashJson.users.find((u) => u.username === '20269901')!;
+    const resetRes = await fetch(`${baseUrl}/api/admin/users/${stuUserObj.id}/reset-password`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({ newPassword: 'newpassword123' }),
+    });
+    assert.equal(resetRes.status, 200);
+
+    const admDashAfter = await fetch(`${baseUrl}/api/admin/dashboard`, { headers: adminHdr });
+    const admDashAfterJson = (await admDashAfter.json()) as {
+      passwordResetRequests: Array<{ identifier: string; status: string }>;
+    };
+    assert.ok(
+      admDashAfterJson.passwordResetRequests.some((r) => r.identifier === '20269901' && r.status === 'Selesai'),
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    resetStoreCacheForTests();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+    if (prevUrl !== undefined) process.env.KV_REST_API_URL = prevUrl;
+    if (prevToken !== undefined) process.env.KV_REST_API_TOKEN = prevToken;
+    if (prevDataDir === undefined) delete process.env.SIAKAD_DATA_DIR;
+    else process.env.SIAKAD_DATA_DIR = prevDataDir;
   }
 });

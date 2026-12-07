@@ -11,14 +11,22 @@ import {
   FileText,
   Megaphone,
   Printer,
+  RefreshCw,
+  Search,
   ShieldAlert,
   Trash2,
   UserCheck,
+  Users,
 } from 'lucide-react';
 import {
   apiRequest,
+  clearDraft,
   downloadAuthenticatedUpload,
   downloadCsv,
+  readDraft,
+  readStoredTab,
+  writeDraft,
+  writeStoredTab,
 } from '../api/client.ts';
 import {
   canTeacherEditAttendance,
@@ -53,6 +61,17 @@ interface TeacherStudent {
   name: string;
   classId: string;
   className: string;
+  parentName?: string;
+}
+
+interface TeacherDirectoryItem {
+  id: string;
+  nip: string;
+  name: string;
+  subRole: string;
+  isHomeroom: boolean;
+  isPicketOrBk: boolean;
+  subjects: string[];
 }
 
 interface TeacherLeave extends LeaveRequest {
@@ -71,11 +90,19 @@ interface TeacherTask extends LearningTask {
 }
 
 interface TeacherDashboardData {
+  teacher?: {
+    id: string;
+    name: string;
+    subRole: string;
+    isHomeroom: boolean;
+    isPicketOrBk: boolean;
+  };
   settings: SchoolGeofenceSettings;
   schedules: TeacherSchedule[];
   homeroomClasses: Classroom[];
   classes: Array<Classroom & { studentCount: number }>;
   students: TeacherStudent[];
+  teachers?: TeacherDirectoryItem[];
   attendances: AttendanceRecord[];
   leaves: TeacherLeave[];
   recaps: Array<{ classId: string; className: string; rows: ClassRecapRow[] }>;
@@ -90,43 +117,81 @@ interface TeacherWorkspaceProps {
   onLogout: () => void;
 }
 
+const TEACHER_TABS = ['beranda', 'presensi', 'data_akademik', 'informasi', 'izin_bk', 'tugas', 'rekap'] as const;
+
 export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
-  const [activeTab, setActiveTab] = useState('beranda');
+  const [activeTab, setActiveTabState] = useState(() => readStoredTab(user.id, TEACHER_TABS, 'beranda'));
+  const setActiveTab = (tab: string) => {
+    setActiveTabState(tab);
+    writeStoredTab(user.id, tab);
+  };
   const [data, setData] = useState<TeacherDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Attendance taking state
   const [selectedScheduleId, setSelectedScheduleId] = useState('');
   const [attendanceDate, setAttendanceDate] = useState(formatLocalYmd());
   const [statusMap, setStatusMap] = useState<Record<string, AttendanceStatus>>({});
+  const [hasUnsavedAttDraft, setHasUnsavedAttDraft] = useState(false);
   const [savingAttendance, setSavingAttendance] = useState(false);
+
+  // Student & Teacher directory inspection state
+  const [studentQuery, setStudentQuery] = useState('');
+  const [studentClassFilter, setStudentClassFilter] = useState('ALL');
+  const [inspectedStudentNis, setInspectedStudentNis] = useState<string | null>(null);
+  const [teacherQuery, setTeacherQuery] = useState('');
 
   // Leave decision state
   const [rejectingLeaveId, setRejectingLeaveId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [returnTimes, setReturnTimes] = useState<Record<string, string>>({});
+  const [savingLeaveId, setSavingLeaveId] = useState<string | null>(null);
 
   // BK counseling state
   const [bkNis, setBkNis] = useState('');
-  const [bkNote, setBkNote] = useState('');
-  const [bkFollowUp, setBkFollowUp] = useState('');
+  const [bkNote, setBkNote] = useState(() => readDraft<string>(`teacher_bk_note_${user.id}`) ?? '');
+  const [bkFollowUp, setBkFollowUp] = useState(() => readDraft<string>(`teacher_bk_act_${user.id}`) ?? '');
   const [savingBk, setSavingBk] = useState(false);
 
   // Grading state
   const [gradeInputs, setGradeInputs] = useState<Record<string, { score: string; feedback: string }>>({});
+  const [savingGradeId, setSavingGradeId] = useState<string | null>(null);
 
   // Announcements state
-  const [annTitle, setAnnTitle] = useState('');
+  const [annTitle, setAnnTitle] = useState(() => readDraft<string>(`teacher_ann_title_${user.id}`) ?? '');
   const [annCategory, setAnnCategory] = useState<AnnouncementCategory>('Umum');
   const [annClassId, setAnnClassId] = useState('ALL');
-  const [annContent, setAnnContent] = useState('');
+  const [annContent, setAnnContent] = useState(() => readDraft<string>(`teacher_ann_body_${user.id}`) ?? '');
   const [savingAnnouncement, setSavingAnnouncement] = useState(false);
 
   // Recap filter
   const [recapClassId, setRecapClassId] = useState('');
 
+  // Auto-save BK and Announcement drafts locally so refreshes never wipe teacher typing
+  useEffect(() => {
+    if (bkNote) writeDraft(`teacher_bk_note_${user.id}`, bkNote);
+    else clearDraft(`teacher_bk_note_${user.id}`);
+  }, [bkNote, user.id]);
+
+  useEffect(() => {
+    if (bkFollowUp) writeDraft(`teacher_bk_act_${user.id}`, bkFollowUp);
+    else clearDraft(`teacher_bk_act_${user.id}`);
+  }, [bkFollowUp, user.id]);
+
+  useEffect(() => {
+    if (annTitle) writeDraft(`teacher_ann_title_${user.id}`, annTitle);
+    else clearDraft(`teacher_ann_title_${user.id}`);
+  }, [annTitle, user.id]);
+
+  useEffect(() => {
+    if (annContent) writeDraft(`teacher_ann_body_${user.id}`, annContent);
+    else clearDraft(`teacher_ann_body_${user.id}`);
+  }, [annContent, user.id]);
+
   const loadData = useCallback(async () => {
+    setLoadError(null);
     try {
       const res = await apiRequest<TeacherDashboardData>('/api/teacher/dashboard');
       setData(res);
@@ -140,10 +205,9 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
         setBkNis((prev) => prev || res.students[0]!.nis);
       }
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Gagal memuat portal guru.',
-      });
+      const msg = err instanceof Error ? err.message : 'Gagal memuat portal guru.';
+      setLoadError(msg);
+      setFeedback({ type: 'err', text: msg });
     } finally {
       setLoading(false);
     }
@@ -163,18 +227,26 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
     return data.students.filter((st) => st.classId === activeSchedule.classId);
   }, [data, activeSchedule]);
 
-  // Sync statusMap when schedule or date changes
+  const attDraftKey = activeSchedule
+    ? `teacher_att_${user.id}_${activeSchedule.id}_${attendanceDate}`
+    : '';
+
+  // Sync statusMap when schedule or date changes (restore unsaved local draft if present)
   useEffect(() => {
     if (!data || !activeSchedule) return;
+    const savedDraft = attDraftKey ? readDraft<Record<string, AttendanceStatus>>(attDraftKey) : null;
     const nextMap: Record<string, AttendanceStatus> = {};
     for (const stu of classStudents) {
+      if (savedDraft && savedDraft[stu.nis]) {
+        nextMap[stu.nis] = savedDraft[stu.nis]!;
+        continue;
+      }
       const existing = data.attendances.find(
         (a) => a.nis === stu.nis && a.scheduleId === activeSchedule.id && a.date === attendanceDate,
       );
       if (existing) {
         nextMap[stu.nis] = existing.status;
       } else {
-        // Pre-fill approved leave (Sakit / Keperluan)
         const approvedLeave = data.leaves.find(
           (l) =>
             l.nis === stu.nis &&
@@ -190,7 +262,16 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
       }
     }
     setStatusMap(nextMap);
-  }, [data, activeSchedule, attendanceDate, classStudents]);
+    setHasUnsavedAttDraft(Boolean(savedDraft));
+  }, [data, activeSchedule, attendanceDate, classStudents, attDraftKey]);
+
+  function updateAttendanceStatusMap(nextMap: Record<string, AttendanceStatus>) {
+    setStatusMap(nextMap);
+    if (attDraftKey) {
+      writeDraft(attDraftKey, nextMap);
+      setHasUnsavedAttDraft(true);
+    }
+  }
 
   function handleMarkAllPresent() {
     if (!data) return;
@@ -205,11 +286,11 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
       );
       next[stu.nis] = approvedLeave ? (approvedLeave.category === 'Sakit' ? 'Sakit' : 'Izin') : 'Hadir';
     }
-    setStatusMap(next);
+    updateAttendanceStatusMap(next);
   }
 
   async function handleSaveAttendance() {
-    if (!activeSchedule) return;
+    if (!activeSchedule || savingAttendance) return;
     setSavingAttendance(true);
     setFeedback(null);
     try {
@@ -225,9 +306,13 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
           entries,
         }),
       });
+      if (attDraftKey) {
+        clearDraft(attDraftKey);
+      }
+      setHasUnsavedAttDraft(false);
       setFeedback({
         type: 'ok',
-        text: `Presensi kelas ${activeSchedule.className} (${activeSchedule.subject}) berhasil disimpan. Notifikasi Alpa otomatis dikirim ke orang tua bila ada.`,
+        text: `Presensi kelas ${activeSchedule.className} (${activeSchedule.subject}) berhasil disimpan permanen. Notifikasi Alpa otomatis dikirim ke orang tua bila ada.`,
       });
       await loadData();
     } catch (err) {
@@ -241,6 +326,8 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
   }
 
   async function handleLeaveDecision(id: string, status: 'Disetujui' | 'Ditolak', reasonText?: string) {
+    if (savingLeaveId) return;
+    setSavingLeaveId(id);
     setFeedback(null);
     try {
       await apiRequest(`/api/teacher/leaves/${id}/decision`, {
@@ -256,11 +343,15 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
         type: 'err',
         text: err instanceof Error ? err.message : 'Gagal memproses keputusan izin.',
       });
+    } finally {
+      setSavingLeaveId(null);
     }
   }
 
   async function handleLogReturnTime(id: string) {
+    if (savingLeaveId) return;
     const time = returnTimes[id] || new Date().toTimeString().slice(0, 5);
+    setSavingLeaveId(id);
     setFeedback(null);
     try {
       await apiRequest(`/api/teacher/leaves/${id}/decision`, {
@@ -274,11 +365,14 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
         type: 'err',
         text: err instanceof Error ? err.message : 'Gagal mencatat jam kembali.',
       });
+    } finally {
+      setSavingLeaveId(null);
     }
   }
 
   async function handleSaveBk(e: React.FormEvent) {
     e.preventDefault();
+    if (savingBk) return;
     setSavingBk(true);
     setFeedback(null);
     try {
@@ -290,9 +384,11 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
           followUpAction: bkFollowUp,
         }),
       });
+      clearDraft(`teacher_bk_note_${user.id}`);
+      clearDraft(`teacher_bk_act_${user.id}`);
       setBkNote('');
       setBkFollowUp('');
-      setFeedback({ type: 'ok', text: 'Catatan pembinaan BK berhasil disimpan.' });
+      setFeedback({ type: 'ok', text: 'Catatan pembinaan BK berhasil disimpan permanen.' });
       await loadData();
     } catch (err) {
       setFeedback({
@@ -305,11 +401,13 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
   }
 
   async function handleGradeSubmission(submissionId: string) {
+    if (savingGradeId) return;
     const input = gradeInputs[submissionId];
     if (!input || input.score === '') {
       setFeedback({ type: 'err', text: 'Masukkan nilai angka 0 - 100.' });
       return;
     }
+    setSavingGradeId(submissionId);
     try {
       await apiRequest(`/api/teacher/submissions/${submissionId}/grade`, {
         method: 'POST',
@@ -318,18 +416,21 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
           teacherFeedback: input.feedback,
         }),
       });
-      setFeedback({ type: 'ok', text: 'Nilai tugas siswa berhasil disimpan.' });
+      setFeedback({ type: 'ok', text: 'Nilai tugas siswa berhasil disimpan permanen.' });
       await loadData();
     } catch (err) {
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'Gagal memberi nilai tugas.',
       });
+    } finally {
+      setSavingGradeId(null);
     }
   }
 
   async function handleCreateAnnouncement(e: React.FormEvent) {
     e.preventDefault();
+    if (savingAnnouncement) return;
     setSavingAnnouncement(true);
     setFeedback(null);
     try {
@@ -342,11 +443,13 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
           content: annContent,
         }),
       });
+      clearDraft(`teacher_ann_title_${user.id}`);
+      clearDraft(`teacher_ann_body_${user.id}`);
       setAnnTitle('');
       setAnnContent('');
       setFeedback({
         type: 'ok',
-        text: 'Informasi pengumuman berhasil diterbitkan dan dikirimkan ke portal Mahasiswa / Siswa.',
+        text: 'Informasi pengumuman berhasil diterbitkan permanen ke portal Mahasiswa / Siswa.',
       });
       await loadData();
     } catch (err) {
@@ -392,9 +495,67 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
     return list;
   }, [data]);
 
+  const filteredDirectoryStudents = useMemo(() => {
+    if (!data) return [];
+    const q = studentQuery.trim().toLowerCase();
+    return data.students.filter((st) => {
+      if (studentClassFilter !== 'ALL' && st.classId !== studentClassFilter) return false;
+      if (!q) return true;
+      return (
+        st.nis.toLowerCase().includes(q) ||
+        st.name.toLowerCase().includes(q) ||
+        st.className.toLowerCase().includes(q) ||
+        (st.parentName ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [data, studentQuery, studentClassFilter]);
+
+  const filteredDirectoryTeachers = useMemo(() => {
+    const list = data?.teachers ?? [];
+    const q = teacherQuery.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (t) =>
+        t.nip.toLowerCase().includes(q) ||
+        t.name.toLowerCase().includes(q) ||
+        t.subRole.toLowerCase().includes(q) ||
+        t.subjects.some((subj) => subj.toLowerCase().includes(q)),
+    );
+  }, [data, teacherQuery]);
+
+  const inspectedStudent = useMemo(() => {
+    if (!data || !inspectedStudentNis) return null;
+    const stu = data.students.find((s) => s.nis === inspectedStudentNis);
+    if (!stu) return null;
+    const stuAtt = data.attendances
+      .filter((a) => a.nis === stu.nis)
+      .sort((a, b) => b.date.localeCompare(a.date));
+    const stuLeaves = data.leaves.filter((l) => l.nis === stu.nis);
+    const stuBk = data.counselings.filter((c) => c.nis === stu.nis);
+    const stuSubmissions = data.tasks
+      .map((t) => {
+        const sub = t.submissions.find((s) => s.nis === stu.nis);
+        return sub ? { taskTitle: t.title, subject: t.subject, type: t.type, sub } : null;
+      })
+      .filter((item): item is NonNullable<typeof item> => Boolean(item));
+    return { stu, stuAtt, stuLeaves, stuBk, stuSubmissions };
+  }, [data, inspectedStudentNis]);
+
+  const isPicketOrBk = Boolean(data?.teacher?.isPicketOrBk);
+  const isHomeroom = Boolean(data?.teacher?.isHomeroom);
+  const roleTitle =
+    isPicketOrBk && isHomeroom
+      ? 'Portal Wali Kelas & Guru BK'
+      : isPicketOrBk
+        ? 'Portal Guru Piket & BK'
+        : isHomeroom
+          ? 'Portal Guru & Wali Kelas'
+          : 'Portal Guru Mata Pelajaran';
+
   const navItems: NavItem[] = [
     { id: 'beranda', label: 'Beranda & Notifikasi', icon: <Bell className="w-4 h-4" />, badgeCount: unreadNotifs },
     { id: 'presensi', label: 'Presensi Kelas', icon: <CalendarCheck className="w-4 h-4" /> },
+    { id: 'data_akademik', label: 'Data Siswa & Guru', icon: <Users className="w-4 h-4" /> },
     {
       id: 'informasi',
       label: 'Informasi & Pengumuman',
@@ -403,7 +564,7 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
     },
     {
       id: 'izin_bk',
-      label: 'Izin, Piket & BK',
+      label: isPicketOrBk ? 'Piket, Izin & BK' : 'Persetujuan Izin & BK',
       icon: <UserCheck className="w-4 h-4" />,
       badgeCount: pendingLeavesCount,
     },
@@ -418,7 +579,7 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
       user={user}
       schoolName={data?.settings.schoolName ?? 'Portal Sekolah'}
       academicTerm={data?.settings.academicTerm ?? 'Semester Gasal 2026/2027'}
-      roleTitle="Portal Guru & Wali Kelas"
+      roleTitle={roleTitle}
       navItems={navItems}
       activeTab={activeTab}
       onSelectTab={(t) => {
@@ -429,20 +590,50 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
     >
       {feedback && (
         <div
-          role="status"
-          className={`mb-5 p-3.5 rounded-md border text-sm no-print ${
+          role={feedback.type === 'err' ? 'alert' : 'status'}
+          className={`mb-5 p-3.5 rounded-md border text-sm no-print flex flex-wrap items-center justify-between gap-3 ${
             feedback.type === 'ok'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
               : 'bg-red-50 border-red-200 text-red-900'
           }`}
         >
-          {feedback.text}
+          <span>{feedback.text}</span>
+          {feedback.type === 'err' && (
+            <button
+              type="button"
+              onClick={() => {
+                setLoading(true);
+                void loadData();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-white border border-red-300 text-xs font-semibold text-red-800 hover:bg-red-100 shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Coba lagi</span>
+            </button>
+          )}
         </div>
       )}
 
-      {loading || !data ? (
-        <div className="bg-white border border-slate-200 rounded-lg p-8 text-sm text-slate-500">
+      {loading ? (
+        <div className="bg-white border border-slate-200 rounded-lg p-8 text-sm text-slate-600">
           Memuat portal guru...
+        </div>
+      ) : !data ? (
+        <div className="bg-white border border-slate-200 rounded-lg p-8 space-y-3">
+          <div className="text-sm font-semibold text-red-800">
+            {loadError || 'Gagal memuat data portal guru.'}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              void loadData();
+            }}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white text-xs font-semibold hover:opacity-90"
+          >
+            <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Coba lagi</span>
+          </button>
         </div>
       ) : (
         <>
@@ -450,14 +641,14 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
             <div className="space-y-6">
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="bg-white border border-slate-200 rounded-lg p-4">
-                  <div className="text-xs text-slate-500">Jadwal Mengajar</div>
+                  <div className="text-xs text-slate-600">Jadwal Mengajar</div>
                   <div className="mt-1 text-2xl font-display font-bold font-mono tabular-nums text-slate-900">
                     {data.schedules.length}
                   </div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-4">
-                  <div className="text-xs text-slate-500">Pemberitahuan Baru</div>
-                  <div className="mt-1 text-2xl font-display font-bold font-mono tabular-nums text-[#1D4ED8]">
+                  <div className="text-xs text-slate-600">Pemberitahuan Baru</div>
+                  <div className="mt-1 text-2xl font-display font-bold font-mono tabular-nums text-[var(--brand-primary,#0F2A4A)]">
                     {unreadNotifs}
                   </div>
                 </div>
@@ -539,7 +730,7 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
                             setSelectedScheduleId(sc.id);
                             setActiveTab('presensi');
                           }}
-                          className="px-3 py-1.5 text-xs font-semibold bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white rounded shrink-0"
+                          className="px-3 py-1.5 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white rounded shrink-0"
                         >
                           Isi Presensi
                         </button>
@@ -633,17 +824,33 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
                   <tbody className="divide-y divide-slate-200">
                     {classStudents.map((stu) => {
                       const currentStatus = statusMap[stu.nis] ?? 'Hadir';
+                      const recordedEntry = activeSchedule
+                        ? data.attendances.find(
+                            (a) =>
+                              a.nis === stu.nis &&
+                              a.scheduleId === activeSchedule.id &&
+                              a.date === attendanceDate,
+                          )
+                        : undefined;
+                      const isLate =
+                        (recordedEntry?.lateMinutes ?? 0) > 0 ||
+                        Boolean(recordedEntry?.note?.includes('Terlambat'));
                       return (
                         <tr key={stu.nis} className="hover:bg-slate-50">
                           <td className="px-6 py-3 font-mono tabular-nums text-slate-600">{stu.nis}</td>
-                          <td className="px-6 py-3 font-medium text-slate-900">{stu.name}</td>
+                          <td className="px-6 py-3">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-medium text-slate-900">{stu.name}</span>
+                              {isLate && <StatusTag status="Terlambat" />}
+                            </div>
+                          </td>
                           <td className="px-6 py-3">
                             <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-md">
                               {(['Hadir', 'Izin', 'Sakit', 'Alpa'] as AttendanceStatus[]).map((st) => (
                                 <button
                                   key={st}
                                   type="button"
-                                  onClick={() => setStatusMap({ ...statusMap, [stu.nis]: st })}
+                                  onClick={() => updateAttendanceStatusMap({ ...statusMap, [stu.nis]: st })}
                                   className={`px-3 py-1 text-xs font-medium rounded transition-colors ${
                                     currentStatus === st
                                       ? st === 'Hadir'
@@ -666,17 +873,264 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
                 </table>
               </div>
 
-              <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex justify-end">
+              <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs text-slate-600">
+                  {hasUnsavedAttDraft
+                    ? 'Draf perubahan tersimpan otomatis di peramban. Klik Simpan Presensi Kelas untuk simpan permanen ke server.'
+                    : 'Semua data presensi kelas tersimpan permanen di server.'}
+                </div>
                 <button
                   type="button"
                   disabled={savingAttendance || !canTeacherEditAttendance(attendanceDate)}
                   onClick={handleSaveAttendance}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-50"
+                  className="inline-flex items-center gap-2 px-5 py-2.5 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-50"
                 >
                   <ClipboardCheck className="w-4 h-4" aria-hidden="true" />
                   <span>{savingAttendance ? 'Menyimpan...' : 'Simpan Presensi Kelas'}</span>
                 </button>
               </div>
+            </div>
+          )}
+
+          {activeTab === 'data_akademik' && (
+            <div className="space-y-6">
+              {/* Student / Mahasiswa Data Inspection */}
+              <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <div className="p-6 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <h2 className="font-display font-semibold text-base text-slate-900">
+                      Pemeriksaan Data Siswa / Mahasiswa ({filteredDirectoryStudents.length})
+                    </h2>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Cari berdasarkan NISN, nama, atau kelas untuk memeriksa rincian kehadiran, keterlambatan, izin, BK, dan tugas.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                      <input
+                        type="search"
+                        aria-label="Cari siswa berdasarkan NISN atau nama"
+                        value={studentQuery}
+                        onChange={(e) => setStudentQuery(e.target.value)}
+                        placeholder="Cari NISN / Nama siswa..."
+                        className="pl-9 pr-3 py-2 text-xs border border-slate-300 rounded-md w-56 bg-white"
+                      />
+                    </div>
+                    <select
+                      aria-label="Filter kelas siswa"
+                      value={studentClassFilter}
+                      onChange={(e) => setStudentClassFilter(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="ALL">Semua Kelas ({data.students.length})</option>
+                      {data.classes.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({c.studentCount})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {inspectedStudent && (
+                  <div className="p-6 bg-slate-50 border-b border-slate-200 space-y-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <div className="text-xs font-mono text-slate-500">
+                          NISN {inspectedStudent.stu.nis} · {inspectedStudent.stu.className}
+                        </div>
+                        <h3 className="font-display font-bold text-base text-slate-900">
+                          Detail Data: {inspectedStudent.stu.name}
+                        </h3>
+                        <div className="text-xs text-slate-600 mt-0.5">
+                          Orang Tua / Wali: {inspectedStudent.stu.parentName || '-'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setInspectedStudentNis(null)}
+                        className="px-3 py-1.5 text-xs font-semibold border border-slate-300 bg-white rounded hover:bg-slate-100"
+                      >
+                        Tutup Detail
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                      <div className="bg-white border border-slate-200 rounded-md p-4 space-y-2">
+                        <div className="text-xs font-semibold text-slate-800">
+                          Riwayat Presensi ({inspectedStudent.stuAtt.length})
+                        </div>
+                        {inspectedStudent.stuAtt.length === 0 ? (
+                          <div className="text-xs text-slate-500">Belum ada catatan presensi.</div>
+                        ) : (
+                          <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                            {inspectedStudent.stuAtt.slice(0, 15).map((att) => (
+                              <div
+                                key={att.id}
+                                className="flex flex-wrap items-center justify-between gap-2 text-xs py-1.5 border-b border-slate-100 last:border-0"
+                              >
+                                <div>
+                                  <span className="font-mono text-slate-600">{att.date}</span>
+                                  {att.note && <span className="ml-2 text-slate-700">{att.note}</span>}
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  {(att.lateMinutes ?? 0) > 0 && <StatusTag status="Terlambat" />}
+                                  <StatusTag status={att.status} />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="bg-white border border-slate-200 rounded-md p-4 space-y-2">
+                        <div className="text-xs font-semibold text-slate-800">
+                          Izin ({inspectedStudent.stuLeaves.length}), BK ({inspectedStudent.stuBk.length}) &amp; Tugas ({inspectedStudent.stuSubmissions.length})
+                        </div>
+                        <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1 text-xs">
+                          {inspectedStudent.stuLeaves.map((lv) => (
+                            <div key={lv.id} className="flex items-center justify-between gap-2 py-1 border-b border-slate-100">
+                              <span className="text-slate-700">
+                                {lv.category} ({lv.date}): {lv.reason}
+                              </span>
+                              <StatusTag status={lv.status} />
+                            </div>
+                          ))}
+                          {inspectedStudent.stuBk.map((cn) => (
+                            <div key={cn.id} className="py-1 border-b border-slate-100 text-red-900">
+                              BK ({cn.date}): {cn.note}
+                            </div>
+                          ))}
+                          {inspectedStudent.stuSubmissions.map((item) => (
+                            <div key={item.sub.id} className="flex items-center justify-between gap-2 py-1 border-b border-slate-100">
+                              <span className="text-slate-700">
+                                {item.type === 'pretest' ? 'Pre-test' : 'Tugas'}: {item.taskTitle}
+                              </span>
+                              <span className="font-mono font-semibold text-slate-900">
+                                {typeof item.sub.score === 'number' ? `Nilai ${item.sub.score}` : item.sub.status}
+                              </span>
+                            </div>
+                          ))}
+                          {inspectedStudent.stuLeaves.length === 0 &&
+                            inspectedStudent.stuBk.length === 0 &&
+                            inspectedStudent.stuSubmissions.length === 0 && (
+                              <div className="text-slate-500">Belum ada catatan izin, BK, atau pengumpulan tugas.</div>
+                            )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {filteredDirectoryStudents.length === 0 ? (
+                  <div className="p-6 text-sm text-slate-500">
+                    Tidak ada data siswa yang sesuai filter pencarian.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm text-left">
+                      <thead className="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                        <tr>
+                          <th className="px-6 py-3 font-semibold">NISN</th>
+                          <th className="px-6 py-3 font-semibold">Nama Siswa / Mahasiswa</th>
+                          <th className="px-6 py-3 font-semibold">Kelas</th>
+                          <th className="px-6 py-3 font-semibold">Orang Tua / Wali</th>
+                          <th className="px-6 py-3 font-semibold text-right">Hadir</th>
+                          <th className="px-6 py-3 font-semibold text-right">Izin/Sakit</th>
+                          <th className="px-6 py-3 font-semibold text-right">Alpa</th>
+                          <th className="px-6 py-3 font-semibold text-right">Aksi</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {filteredDirectoryStudents.map((stu) => {
+                          const attList = data.attendances.filter((a) => a.nis === stu.nis);
+                          const hadirCount = attList.filter((a) => a.status === 'Hadir').length;
+                          const izinSakitCount = attList.filter((a) => a.status === 'Izin' || a.status === 'Sakit').length;
+                          const alpaCount = attList.filter((a) => a.status === 'Alpa').length;
+                          const isSelected = inspectedStudentNis === stu.nis;
+                          return (
+                            <tr key={stu.nis} className={isSelected ? 'bg-blue-50/50' : 'hover:bg-slate-50'}>
+                              <td className="px-6 py-3 font-mono tabular-nums text-slate-600">{stu.nis}</td>
+                              <td className="px-6 py-3 font-medium text-slate-900">{stu.name}</td>
+                              <td className="px-6 py-3 text-slate-600">{stu.className}</td>
+                              <td className="px-6 py-3 text-slate-600">{stu.parentName || '-'}</td>
+                              <td className="px-6 py-3 font-mono tabular-nums text-right text-emerald-700">{hadirCount}</td>
+                              <td className="px-6 py-3 font-mono tabular-nums text-right text-amber-700">{izinSakitCount}</td>
+                              <td className="px-6 py-3 font-mono tabular-nums text-right text-red-700">{alpaCount}</td>
+                              <td className="px-6 py-3 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => setInspectedStudentNis(isSelected ? null : stu.nis)}
+                                  className="px-3 py-1 text-xs font-semibold border border-slate-300 rounded bg-white hover:bg-slate-100 text-slate-800"
+                                >
+                                  {isSelected ? 'Tutup' : 'Periksa Detail'}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+
+              {/* Teachers Directory */}
+              <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <div className="p-6 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <h2 className="font-display font-semibold text-base text-slate-900">
+                      Direktori Data Guru Terdaftar ({filteredDirectoryTeachers.length})
+                    </h2>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Seluruh data guru tersimpan permanen di server dan hanya dapat diubah atau dihapus oleh Administrator sekolah.
+                    </p>
+                  </div>
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                    <input
+                      type="search"
+                      aria-label="Cari guru berdasarkan NIP, nama, atau mapel"
+                      value={teacherQuery}
+                      onChange={(e) => setTeacherQuery(e.target.value)}
+                      placeholder="Cari NIP / Nama guru..."
+                      className="pl-9 pr-3 py-2 text-xs border border-slate-300 rounded-md w-56 bg-white"
+                    />
+                  </div>
+                </div>
+
+                {filteredDirectoryTeachers.length === 0 ? (
+                  <div className="p-6 text-sm text-slate-500">
+                    Tidak ada data guru yang sesuai pencarian.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm text-left">
+                      <thead className="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                        <tr>
+                          <th className="px-6 py-3 font-semibold">NIP / ID</th>
+                          <th className="px-6 py-3 font-semibold">Nama Lengkap Guru</th>
+                          <th className="px-6 py-3 font-semibold">Peran Akademik</th>
+                          <th className="px-6 py-3 font-semibold">Mata Pelajaran Diampu</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {filteredDirectoryTeachers.map((t) => (
+                          <tr key={t.id} className="hover:bg-slate-50">
+                            <td className="px-6 py-3 font-mono tabular-nums text-slate-600">{t.nip}</td>
+                            <td className="px-6 py-3 font-medium text-slate-900">{t.name}</td>
+                            <td className="px-6 py-3 text-slate-700">{t.subRole}</td>
+                            <td className="px-6 py-3 text-slate-600">
+                              {t.subjects.length > 0 ? t.subjects.join(', ') : '-'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
             </div>
           )}
 
@@ -727,15 +1181,17 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
                             <>
                               <button
                                 type="button"
+                                disabled={savingLeaveId === lv.id}
                                 onClick={() => handleLeaveDecision(lv.id, 'Disetujui')}
-                                className="px-3 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded"
+                                className="px-3 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded disabled:opacity-50"
                               >
-                                Setujui Izin
+                                {savingLeaveId === lv.id ? 'Memproses...' : 'Setujui Izin'}
                               </button>
                               <button
                                 type="button"
+                                disabled={savingLeaveId === lv.id}
                                 onClick={() => setRejectingLeaveId(rejectingLeaveId === lv.id ? null : lv.id)}
-                                className="px-3 py-1.5 text-xs font-semibold bg-red-600 hover:bg-red-700 text-white rounded"
+                                className="px-3 py-1.5 text-xs font-semibold bg-red-600 hover:bg-red-700 text-white rounded disabled:opacity-50"
                               >
                                 Tolak Izin
                               </button>
@@ -753,10 +1209,11 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
                               />
                               <button
                                 type="button"
+                                disabled={savingLeaveId === lv.id}
                                 onClick={() => handleLogReturnTime(lv.id)}
-                                className="px-3 py-1.5 text-xs font-semibold bg-[#1D4ED8] text-white rounded hover:bg-blue-700"
+                                className="px-3 py-1.5 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] text-white rounded hover:opacity-90 disabled:opacity-50"
                               >
-                                Catat Jam Kembali
+                                {savingLeaveId === lv.id ? 'Menyimpan...' : 'Catat Jam Kembali'}
                               </button>
                             </div>
                           )}
@@ -773,10 +1230,11 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
                             />
                             <button
                               type="button"
+                              disabled={savingLeaveId === lv.id}
                               onClick={() => handleLeaveDecision(lv.id, 'Ditolak', rejectReason)}
-                              className="px-3 py-1.5 text-xs font-semibold bg-red-700 text-white rounded"
+                              className="px-3 py-1.5 text-xs font-semibold bg-red-700 text-white rounded disabled:opacity-50"
                             >
-                              Konfirmasi Tolak
+                              {savingLeaveId === lv.id ? 'Menyimpan...' : 'Konfirmasi Tolak'}
                             </button>
                           </div>
                         )}
@@ -858,7 +1316,7 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
                     <button
                       type="submit"
                       disabled={savingBk}
-                      className="w-full py-2 px-4 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md"
+                      className="w-full py-2 px-4 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md"
                     >
                       {savingBk ? 'Menyimpan...' : 'Simpan Catatan BK'}
                     </button>
@@ -898,7 +1356,7 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
               <section className="lg:col-span-5 bg-white border border-slate-200 rounded-lg p-6">
                 <div className="flex items-center gap-2 mb-1">
-                  <Megaphone className="w-5 h-5 text-[var(--brand-primary,#1D4ED8)]" aria-hidden="true" />
+                  <Megaphone className="w-5 h-5 text-[var(--brand-primary,#0F2A4A)]" aria-hidden="true" />
                   <h2 className="font-display font-semibold text-base text-slate-900">
                     Terbitkan Informasi untuk Mahasiswa / Siswa
                   </h2>
@@ -976,7 +1434,7 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
                   <button
                     type="submit"
                     disabled={savingAnnouncement}
-                    className="w-full py-2.5 px-4 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-60"
+                    className="w-full py-2.5 px-4 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-60"
                   >
                     {savingAnnouncement ? 'Menerbitkan...' : 'Publikasikan Informasi'}
                   </button>
@@ -1110,7 +1568,7 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
                                 <button
                                   type="button"
                                   onClick={() => downloadAuthenticatedUpload(sub.filePath!, sub.fileName!)}
-                                  className="text-xs text-[var(--brand-primary,#1D4ED8)] font-medium hover:underline"
+                                  className="text-xs text-[var(--brand-primary,#0F2A4A)] font-medium hover:underline"
                                 >
                                   Unduh Berkas ({sub.fileName})
                                 </button>
@@ -1155,10 +1613,11 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
                                 />
                                 <button
                                   type="button"
+                                  disabled={savingGradeId === sub.id}
                                   onClick={() => handleGradeSubmission(sub.id)}
-                                  className="px-3 py-1.5 text-xs font-semibold bg-[var(--brand-primary,#1D4ED8)] text-white rounded whitespace-nowrap hover:opacity-90"
+                                  className="px-3 py-1.5 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] text-white rounded whitespace-nowrap hover:opacity-90 disabled:opacity-50"
                                 >
-                                  Simpan Nilai
+                                  {savingGradeId === sub.id ? 'Menyimpan...' : 'Simpan Nilai'}
                                 </button>
                               </div>
                             )}
@@ -1221,7 +1680,7 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
                         ]),
                       )
                     }
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#1D4ED8] text-white rounded-md hover:bg-blue-700"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] text-white rounded-md hover:opacity-90"
                   >
                     <Download className="w-3.5 h-3.5" aria-hidden="true" />
                     <span>Unduh CSV</span>

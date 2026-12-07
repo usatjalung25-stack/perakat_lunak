@@ -6,7 +6,11 @@ export const DEFAULT_BRANDING: PortalBranding = {
   academicTerm: 'Semester Gasal 2026/2027',
   portalTitle: 'SIAKAD E-Learning',
   heroHeadline: 'Portal Presensi, Perizinan & Pembelajaran Digital',
-  primaryColor: '#1D4ED8',
+  heroDescription:
+    'Sistem terpadu bergaya E-Learning untuk presensi QR & radius lokasi sekolah, pengajuan izin digital, notifikasi orang tua, pembinaan BK, serta pre-test dan pengumpulan tugas.',
+  heroBackgroundUrl: '',
+  pageBackgroundColor: '#F4F6F9',
+  primaryColor: '#0F2A4A',
   sidebarColor: '#0F2A4A',
   logoUrl: '',
 };

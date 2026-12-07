@@ -14,7 +14,9 @@ import {
   Palette,
   Pencil,
   Printer,
+  RefreshCw,
   RotateCcw,
+  Search,
   Trash2,
   Upload,
   UserPlus,
@@ -26,6 +28,8 @@ import {
   downloadAuthenticatedUpload,
   downloadCsv,
   readFileAsBase64,
+  readStoredTab,
+  writeStoredTab,
 } from '../api/client.ts';
 import { formatLocalYmd, type ClassRecapRow } from '../shared/domain.ts';
 import type {
@@ -34,13 +38,14 @@ import type {
   AttendanceStatus,
   Classroom,
   LearningTask,
+  PasswordResetRequest,
   PublicUser,
   ScheduleItem,
   SchoolGeofenceSettings,
   TaskSubmission,
 } from '../shared/types.ts';
-import { AcademicCrest, PortalShell, StatusTag, type NavItem } from './AcademicLogo.tsx';
-import { useBranding } from './BrandContext.tsx';
+import { AcademicCrest, PasswordInput, PortalShell, StatusTag, type NavItem } from './AcademicLogo.tsx';
+import { DEFAULT_BRANDING, useBranding } from './BrandContext.tsx';
 import { PretestBuilderPanel } from './PretestBuilderPanel.tsx';
 import { SchoolLocationMap } from './SchoolLocationMap.tsx';
 
@@ -74,6 +79,7 @@ interface AdminTask extends LearningTask {
 }
 
 interface AdminDashboardData {
+  persistenceMode?: 'postgres' | 'redis' | 'local-file' | 'tmp-ephemeral';
   settings: SchoolGeofenceSettings;
   users: PublicUser[];
   classes: Classroom[];
@@ -84,6 +90,7 @@ interface AdminDashboardData {
   recaps: Array<{ classId: string; className: string; rows: ClassRecapRow[] }>;
   announcements?: AnnouncementItem[];
   tasks: AdminTask[];
+  passwordResetRequests?: PasswordResetRequest[];
 }
 
 interface AdminWorkspaceProps {
@@ -91,11 +98,18 @@ interface AdminWorkspaceProps {
   onLogout: () => void;
 }
 
+const ADMIN_TABS = ['ringkasan', 'radius', 'tampilan', 'tugas', 'master', 'laporan'] as const;
+
 export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   const { branding, refreshBranding } = useBranding();
-  const [activeTab, setActiveTab] = useState('ringkasan');
+  const [activeTab, setActiveTabState] = useState(() => readStoredTab(user.id, ADMIN_TABS, 'ringkasan'));
+  const setActiveTab = (tab: string) => {
+    setActiveTabState(tab);
+    writeStoredTab(user.id, tab);
+  };
   const [data, setData] = useState<AdminDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Geofencing settings state
@@ -107,12 +121,16 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   const [strictGeofence, setStrictGeofence] = useState(true);
   const [savingSettings, setSavingSettings] = useState(false);
 
-  // Appearance & logo customization state
+  // Appearance, background & logo customization state
   const [portalTitle, setPortalTitle] = useState('');
   const [heroHeadline, setHeroHeadline] = useState('');
-  const [primaryColor, setPrimaryColor] = useState('#1D4ED8');
+  const [heroDescription, setHeroDescription] = useState('');
+  const [primaryColor, setPrimaryColor] = useState('#0F2A4A');
   const [sidebarColor, setSidebarColor] = useState('#0F2A4A');
+  const [pageBackgroundColor, setPageBackgroundColor] = useState('#F4F6F9');
   const [logoFile, setLogoFile] = useState<{ name: string; base64: string } | null>(null);
+  const [heroBgFile, setHeroBgFile] = useState<{ name: string; base64: string } | null>(null);
+  const [heroBgMode, setHeroBgMode] = useState<'default' | 'gradient' | 'custom'>('default');
   const [savingAppearance, setSavingAppearance] = useState(false);
 
   // Admin attendance entry within radius
@@ -166,6 +184,9 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   const [savingStudent, setSavingStudent] = useState(false);
   const [savingClass, setSavingClass] = useState(false);
   const [savingSchedule, setSavingSchedule] = useState(false);
+  const [savingReset, setSavingReset] = useState(false);
+  const [savingAdminPass, setSavingAdminPass] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
 
   const [editingClassId, setEditingClassId] = useState<string | null>(null);
@@ -183,7 +204,14 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   const [editStudentClassId, setEditStudentClassId] = useState('');
   const [editStudentParentName, setEditStudentParentName] = useState('');
 
+  // Directory search & inspection state
+  const [teacherSearch, setTeacherSearch] = useState('');
+  const [studentSearch, setStudentSearch] = useState('');
+  const [studentClassFilter, setStudentClassFilter] = useState('ALL');
+  const [inspectedStudentNis, setInspectedStudentNis] = useState<string | null>(null);
+
   const loadData = useCallback(async (options?: { syncForms?: boolean }) => {
+    setLoadError(null);
     try {
       const res = await apiRequest<AdminDashboardData>('/api/admin/dashboard');
       setData(res);
@@ -197,8 +225,17 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
         setStrictGeofence(res.settings.strictGeofence);
         setPortalTitle(res.settings.portalTitle || 'SIAKAD E-Learning');
         setHeroHeadline(res.settings.heroHeadline || '');
-        setPrimaryColor(res.settings.primaryColor || '#1D4ED8');
+        setHeroDescription(res.settings.heroDescription || DEFAULT_BRANDING.heroDescription || '');
+        setPrimaryColor(res.settings.primaryColor || '#0F2A4A');
         setSidebarColor(res.settings.sidebarColor || '#0F2A4A');
+        setPageBackgroundColor(res.settings.pageBackgroundColor || '#F4F6F9');
+        setHeroBgMode(
+          res.settings.heroBackgroundUrl === 'none'
+            ? 'gradient'
+            : res.settings.heroBackgroundUrl
+              ? 'custom'
+              : 'default',
+        );
         settingsHydratedRef.current = true;
       }
 
@@ -228,10 +265,9 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
         prev && nonAdminUsers.some((u) => u.id === prev) ? prev : (nonAdminUsers[0]?.id ?? ''),
       );
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Gagal memuat dasbor Admin.',
-      });
+      const msg = err instanceof Error ? err.message : 'Gagal memuat dasbor Admin.';
+      setLoadError(msg);
+      setFeedback({ type: 'err', text: msg });
     } finally {
       setLoading(false);
     }
@@ -358,6 +394,24 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
     }
   }
 
+  async function handleHeroBgFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) {
+      setHeroBgFile(null);
+      return;
+    }
+    try {
+      const loaded = await readFileAsBase64(file, 2 * 1024 * 1024);
+      setHeroBgFile({ name: loaded.name, base64: loaded.base64 });
+      setHeroBgMode('custom');
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal membaca berkas gambar latar belakang.',
+      });
+    }
+  }
+
   async function handleSaveAppearance(e: React.FormEvent) {
     e.preventDefault();
     setSavingAppearance(true);
@@ -368,20 +422,26 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
         body: JSON.stringify({
           portalTitle,
           heroHeadline,
+          heroDescription,
           schoolName,
           academicTerm,
           primaryColor,
           sidebarColor,
+          pageBackgroundColor,
           logoName: logoFile?.name,
           logoBase64: logoFile?.base64,
+          heroBgName: heroBgFile?.name,
+          heroBgBase64: heroBgFile?.base64,
+          useGradientHeroBackground: heroBgMode === 'gradient' && !heroBgFile,
         }),
       });
       setLogoFile(null);
+      setHeroBgFile(null);
       await refreshBranding();
       await loadData({ syncForms: true });
       setFeedback({
         type: 'ok',
-        text: 'Tampilan, tema warna, dan logo sekolah berhasil diperbarui di seluruh portal.',
+        text: 'Tampilan, tema warna, latar belakang, dan logo sekolah berhasil diperbarui di seluruh portal.',
       });
     } catch (err) {
       setFeedback({
@@ -409,6 +469,52 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'Gagal mengatur ulang logo.',
+      });
+    } finally {
+      setSavingAppearance(false);
+    }
+  }
+
+  async function handleUseGradientHeroBg() {
+    setSavingAppearance(true);
+    setFeedback(null);
+    try {
+      await apiRequest('/api/admin/settings/appearance', {
+        method: 'PUT',
+        body: JSON.stringify({ useGradientHeroBackground: true }),
+      });
+      setHeroBgFile(null);
+      setHeroBgMode('gradient');
+      await refreshBranding();
+      await loadData({ syncForms: true });
+      setFeedback({ type: 'ok', text: 'Latar belakang banner diubah ke gradien warna tema sekolah.' });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal mengubah latar belakang banner.',
+      });
+    } finally {
+      setSavingAppearance(false);
+    }
+  }
+
+  async function handleResetHeroBg() {
+    setSavingAppearance(true);
+    setFeedback(null);
+    try {
+      await apiRequest('/api/admin/settings/appearance', {
+        method: 'PUT',
+        body: JSON.stringify({ resetHeroBackground: true }),
+      });
+      setHeroBgFile(null);
+      setHeroBgMode('default');
+      await refreshBranding();
+      await loadData({ syncForms: true });
+      setFeedback({ type: 'ok', text: 'Latar belakang banner dikembalikan ke foto bawaan sistem.' });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal mengatur ulang latar belakang banner.',
       });
     } finally {
       setSavingAppearance(false);
@@ -720,11 +826,13 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
 
   async function handleResetUserPassword(e: React.FormEvent) {
     e.preventDefault();
+    if (savingReset) return;
     setFeedback(null);
     if (!resetUserId) {
       setFeedback({ type: 'err', text: 'Pilih pengguna terlebih dahulu.' });
       return;
     }
+    setSavingReset(true);
     try {
       await apiRequest(`/api/admin/users/${resetUserId}/reset-password`, {
         method: 'POST',
@@ -732,16 +840,20 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       });
       setResetPassValue('');
       setFeedback({ type: 'ok', text: 'Kata sandi akun pengguna berhasil diatur ulang.' });
+      await loadData();
     } catch (err) {
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'Gagal mengatur ulang kata sandi.',
       });
+    } finally {
+      setSavingReset(false);
     }
   }
 
   async function handleChangeAdminPassword(e: React.FormEvent) {
     e.preventDefault();
+    if (savingAdminPass) return;
     setFeedback(null);
     if (adminNewPass.trim().length < 6) {
       setFeedback({ type: 'err', text: 'Kata sandi Admin baru minimal 6 karakter.' });
@@ -751,6 +863,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       setFeedback({ type: 'err', text: 'Konfirmasi kata sandi Admin baru tidak cocok.' });
       return;
     }
+    setSavingAdminPass(true);
     try {
       await apiRequest('/api/auth/change-password', {
         method: 'POST',
@@ -768,6 +881,8 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
         type: 'err',
         text: err instanceof Error ? err.message : 'Gagal mengubah kata sandi Administrator.',
       });
+    } finally {
+      setSavingAdminPass(false);
     }
   }
 
@@ -787,7 +902,8 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   async function handleImportBackup(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file) return;
+    if (!file || restoringBackup) return;
+    setRestoringBackup(true);
     setFeedback(null);
     try {
       const text = await file.text();
@@ -809,15 +925,25 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
         type: 'err',
         text: err instanceof Error ? err.message : 'Gagal memulihkan data dari berkas cadangan JSON.',
       });
+    } finally {
+      setRestoringBackup(false);
     }
   }
+
+  const pendingResetCount =
+    data?.passwordResetRequests?.filter((r) => r.status === 'Menunggu').length ?? 0;
 
   const navItems: NavItem[] = [
     { id: 'ringkasan', label: 'Dasbor Admin', icon: <LayoutDashboard className="w-4 h-4" /> },
     { id: 'radius', label: 'Lokasi Maps & Radius', icon: <MapPin className="w-4 h-4" /> },
     { id: 'tampilan', label: 'Tampilan & Logo', icon: <Palette className="w-4 h-4" /> },
     { id: 'tugas', label: 'Pre-test & Kirim Tugas', icon: <BookOpenCheck className="w-4 h-4" /> },
-    { id: 'master', label: 'Data Induk & Akun', icon: <Database className="w-4 h-4" /> },
+    {
+      id: 'master',
+      label: 'Data Induk & Akun',
+      icon: <Database className="w-4 h-4" />,
+      badgeCount: pendingResetCount,
+    },
     { id: 'laporan', label: 'Laporan & Cetak PDF', icon: <FileText className="w-4 h-4" /> },
   ];
 
@@ -839,20 +965,50 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
     >
       {feedback && (
         <div
-          role="status"
-          className={`mb-5 p-3.5 rounded-md border text-sm no-print ${
+          role={feedback.type === 'err' ? 'alert' : 'status'}
+          className={`mb-5 p-3.5 rounded-md border text-sm no-print flex flex-wrap items-center justify-between gap-3 ${
             feedback.type === 'ok'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
               : 'bg-red-50 border-red-200 text-red-900'
           }`}
         >
-          {feedback.text}
+          <span>{feedback.text}</span>
+          {feedback.type === 'err' && (
+            <button
+              type="button"
+              onClick={() => {
+                setLoading(true);
+                void loadData();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-white border border-red-300 text-xs font-semibold text-red-800 hover:bg-red-100 shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Coba lagi</span>
+            </button>
+          )}
         </div>
       )}
 
-      {loading || !data ? (
-        <div className="bg-white border border-slate-200 rounded-lg p-8 text-sm text-slate-500">
+      {loading ? (
+        <div className="bg-white border border-slate-200 rounded-lg p-8 text-sm text-slate-600">
           Memuat konsol Administrator...
+        </div>
+      ) : !data ? (
+        <div className="bg-white border border-slate-200 rounded-lg p-8 space-y-3">
+          <div className="text-sm font-semibold text-red-800">
+            {loadError || 'Gagal memuat dasbor Admin.'}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              void loadData();
+            }}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white text-xs font-semibold hover:opacity-90"
+          >
+            <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Coba lagi</span>
+          </button>
         </div>
       ) : (
         <>
@@ -873,7 +1029,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-4">
                   <div className="text-xs text-slate-500">Radius Sekolah Aktif</div>
-                  <div className="mt-1 text-2xl font-display font-bold font-mono tabular-nums text-[var(--brand-primary,#1D4ED8)]">
+                  <div className="mt-1 text-2xl font-display font-bold font-mono tabular-nums text-[var(--brand-primary,#0F2A4A)]">
                     {data.settings.radiusMeters} m
                   </div>
                 </div>
@@ -905,7 +1061,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                 <button
                   type="button"
                   onClick={() => setActiveTab('radius')}
-                  className="px-4 py-2 text-xs font-semibold bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white rounded-md"
+                  className="px-4 py-2 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white rounded-md"
                 >
                   Atur Lokasi Maps &amp; Radius
                 </button>
@@ -1078,7 +1234,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                     <button
                       type="submit"
                       disabled={savingSettings}
-                      className="w-full py-2.5 px-4 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md"
+                      className="w-full py-2.5 px-4 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md"
                     >
                       {savingSettings ? 'Menyimpan...' : 'Simpan Pengaturan Radius'}
                     </button>
@@ -1164,7 +1320,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                     <button
                       type="submit"
                       disabled={savingAtt}
-                      className="w-full py-2 px-3 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-xs font-semibold rounded-md"
+                      className="w-full py-2 px-3 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-xs font-semibold rounded-md"
                     >
                       {savingAtt ? 'Menyimpan...' : 'Simpan Presensi'}
                     </button>
@@ -1277,7 +1433,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
 
                   <div>
                     <label htmlFor="app-headline" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Judul Slogan / Subjudul Halaman Masuk
+                      Judul Slogan / Banner Halaman Masuk
                     </label>
                     <input
                       id="app-headline"
@@ -1285,6 +1441,20 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                       value={heroHeadline}
                       onChange={(e) => setHeroHeadline(e.target.value)}
                       placeholder="Portal Presensi, Perizinan & Pembelajaran Digital"
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="app-hero-desc" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Deskripsi Banner Halaman Masuk
+                    </label>
+                    <textarea
+                      id="app-hero-desc"
+                      rows={3}
+                      value={heroDescription}
+                      onChange={(e) => setHeroDescription(e.target.value)}
+                      placeholder="Deskripsi singkat fitur portal sekolah di banner halaman masuk..."
                       className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
                     />
                   </div>
@@ -1311,7 +1481,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                         />
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                        {['#1D4ED8', '#0F766E', '#7C3AED', '#B91C1C', '#0369A1'].map((hex) => (
+                        {['#0F2A4A', '#1D4ED8', '#0F766E', '#7C3AED', '#0369A1'].map((hex) => (
                           <button
                             key={hex}
                             type="button"
@@ -1326,7 +1496,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
 
                     <div>
                       <label htmlFor="app-sidebar" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                        Warna Sidebar &amp; Latar Gelap
+                        Warna Sidebar &amp; Header Gelap
                       </label>
                       <div className="flex items-center gap-2">
                         <input
@@ -1357,6 +1527,90 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                         ))}
                       </div>
                     </div>
+                  </div>
+
+                  <div>
+                    <label htmlFor="app-page-bg" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Warna Latar Belakang Halaman Portal
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="app-page-bg"
+                        type="color"
+                        value={pageBackgroundColor}
+                        onChange={(e) => setPageBackgroundColor(e.target.value.toUpperCase())}
+                        className="h-9 w-12 rounded border border-slate-300 cursor-pointer"
+                      />
+                      <input
+                        type="text"
+                        aria-label="Kode hex latar belakang halaman"
+                        value={pageBackgroundColor}
+                        onChange={(e) => setPageBackgroundColor(e.target.value.toUpperCase())}
+                        className="flex-1 px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                      {['#F4F6F9', '#EEF2FF', '#ECFEFF', '#F0FDF4', '#FFFBEB'].map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          onClick={() => setPageBackgroundColor(hex)}
+                          className="px-2 py-0.5 text-[10px] font-mono rounded border border-slate-300 bg-slate-50 hover:bg-slate-100"
+                        >
+                          {hex}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label htmlFor="app-hero-bg-upload" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Gambar Latar Belakang Banner Halaman Masuk (PNG, JPG, WEBP, SVG — maks 2 MB)
+                    </label>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <label
+                        htmlFor="app-hero-bg-upload"
+                        className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold border border-slate-300 rounded-md bg-slate-50 hover:bg-slate-100 cursor-pointer"
+                      >
+                        <ImagePlus className="w-4 h-4" aria-hidden="true" />
+                        <span>Pilih Foto Latar Belakang</span>
+                      </label>
+                      <input
+                        id="app-hero-bg-upload"
+                        type="file"
+                        accept=".png,.jpg,.jpeg,.webp,.svg"
+                        onChange={handleHeroBgFileChange}
+                        className="sr-only"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleUseGradientHeroBg}
+                        disabled={savingAppearance}
+                        className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border rounded-md ${
+                          heroBgMode === 'gradient' && !heroBgFile
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'border-slate-300 hover:bg-slate-50 text-slate-700'
+                        }`}
+                      >
+                        <span>Gunakan Gradien Warna (Tanpa Foto)</span>
+                      </button>
+                      {(branding.heroBackgroundUrl || heroBgFile) && (
+                        <button
+                          type="button"
+                          onClick={handleResetHeroBg}
+                          disabled={savingAppearance}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-300 rounded-md hover:bg-slate-50 text-slate-700"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Reset Latar Bawaan</span>
+                        </button>
+                      )}
+                    </div>
+                    {heroBgFile && (
+                      <div className="mt-1.5 text-xs text-emerald-700 font-medium">
+                        Foto latar siap disimpan: {heroBgFile.name}
+                      </div>
+                    )}
                   </div>
 
                   <div>
@@ -1400,7 +1654,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                   <button
                     type="submit"
                     disabled={savingAppearance}
-                    className="px-5 py-2.5 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-60"
+                    className="px-5 py-2.5 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-60"
                   >
                     {savingAppearance ? 'Menyimpan...' : 'Simpan Tampilan & Logo'}
                   </button>
@@ -1409,14 +1663,17 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
 
               <section className="lg:col-span-5 bg-white border border-slate-200 rounded-lg p-6 space-y-4">
                 <h3 className="font-display font-semibold text-sm text-slate-900">
-                  Pratinjau Tampilan Header &amp; Logo Portal
+                  Pratinjau Tampilan, Latar Belakang &amp; Logo Portal
                 </h3>
                 <div className="rounded-lg overflow-hidden border border-slate-200">
-                  <div className="p-5 bg-[var(--brand-sidebar,#0F2A4A)] text-white space-y-3">
+                  <div
+                    className="p-5 text-white space-y-3"
+                    style={{ backgroundColor: sidebarColor || '#0F2A4A' }}
+                  >
                     <div className="flex items-center gap-3">
                       <AcademicCrest
                         className="w-10 h-10"
-                        logoUrl={logoFile ? `data:image/png;base64,${logoFile.base64}` : branding.logoUrl}
+                        logoUrl={logoFile ? logoFile.base64 : branding.logoUrl}
                       />
                       <div className="min-w-0">
                         <div className="font-display font-bold text-sm text-white truncate">
@@ -1427,15 +1684,58 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                         </div>
                       </div>
                     </div>
-                    <p className="text-xs text-slate-300">
-                      {heroHeadline || branding.heroHeadline}
-                    </p>
                   </div>
-                  <div className="p-5 bg-slate-50 flex items-center justify-between gap-3">
-                    <span className="text-xs text-slate-600">Contoh Tombol Aksi Tema:</span>
-                    <span className="px-3.5 py-1.5 rounded text-xs font-semibold bg-[var(--brand-primary,#1D4ED8)] text-white">
-                      {portalTitle || 'SIAKAD'}
-                    </span>
+
+                  <div
+                    className="p-4 space-y-3"
+                    style={{ backgroundColor: pageBackgroundColor || '#F4F6F9' }}
+                  >
+                    <div
+                      className="relative rounded-md overflow-hidden border border-slate-200"
+                      style={
+                        heroBgMode === 'gradient' && !heroBgFile
+                          ? {
+                              background: `linear-gradient(135deg, ${sidebarColor || '#0F2A4A'} 0%, ${primaryColor || '#0F2A4A'} 100%)`,
+                            }
+                          : undefined
+                      }
+                    >
+                      {heroBgMode === 'gradient' && !heroBgFile ? (
+                        <div className="w-full h-44" aria-hidden="true" />
+                      ) : (
+                        <img
+                          src={
+                            heroBgFile?.base64 ||
+                            (branding.heroBackgroundUrl && branding.heroBackgroundUrl !== 'none'
+                              ? branding.heroBackgroundUrl
+                              : '/src/assets/images/campus_portal_hero_1796636306839.jpg')
+                          }
+                          alt="Pratinjau Latar Belakang Banner"
+                          className="w-full h-44 object-cover"
+                        />
+                      )}
+                      <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/55 to-slate-950/15 flex flex-col justify-end p-4">
+                        <div className="text-[10px] font-medium text-amber-300 mb-1">
+                          {schoolName || branding.schoolName} · Portal Akademik Terpadu
+                        </div>
+                        <div className="font-display font-bold text-sm text-white leading-snug">
+                          {heroHeadline || branding.heroHeadline}
+                        </div>
+                        <p className="text-[11px] text-slate-200 mt-1 line-clamp-2">
+                          {heroDescription || branding.heroDescription}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="p-3 bg-white rounded border border-slate-200 flex items-center justify-between gap-3">
+                      <span className="text-xs text-slate-600">Contoh Tombol Aksi Tema:</span>
+                      <span
+                        className="px-3.5 py-1.5 rounded text-xs font-semibold text-white"
+                        style={{ backgroundColor: primaryColor || '#0F2A4A' }}
+                      >
+                        {portalTitle || 'SIAKAD'}
+                      </span>
+                    </div>
                   </div>
                 </div>
               </section>
@@ -1536,7 +1836,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                                     <button
                                       type="button"
                                       onClick={() => downloadAuthenticatedUpload(sub.filePath!, sub.fileName!)}
-                                      className="text-[var(--brand-primary,#1D4ED8)] font-semibold hover:underline"
+                                      className="text-[var(--brand-primary,#0F2A4A)] font-semibold hover:underline"
                                     >
                                       Unduh Berkas ({sub.fileName})
                                     </button>
@@ -1560,7 +1860,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                 {/* Add Teacher */}
                 <section className="bg-white border border-slate-200 rounded-lg p-6">
                   <div className="flex items-center gap-2 mb-4">
-                    <UserPlus className="w-4 h-4 text-[var(--brand-primary,#1D4ED8)]" aria-hidden="true" />
+                    <UserPlus className="w-4 h-4 text-[var(--brand-primary,#0F2A4A)]" aria-hidden="true" />
                     <h2 className="font-display font-semibold text-base text-slate-900">
                       Tambah Akun Guru / Wali Kelas / BK
                     </h2>
@@ -1585,9 +1885,8 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                         <label htmlFor="m-tpass" className="block text-xs font-semibold text-slate-700 mb-1">
                           Kata Sandi Guru
                         </label>
-                        <input
+                        <PasswordInput
                           id="m-tpass"
-                          type="password"
                           minLength={6}
                           value={newTeacherPass}
                           onChange={(e) => setNewTeacherPass(e.target.value)}
@@ -1632,7 +1931,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                     <button
                       type="submit"
                       disabled={savingTeacher}
-                      className="w-full py-2 px-4 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-50"
+                      className="w-full py-2 px-4 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-50"
                     >
                       {savingTeacher ? 'Menyimpan...' : 'Simpan Akun Guru'}
                     </button>
@@ -1699,9 +1998,8 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                         <label htmlFor="m-pass" className="block text-xs font-semibold text-slate-700 mb-1">
                           Kata Sandi Siswa (min. 6)
                         </label>
-                        <input
+                        <PasswordInput
                           id="m-pass"
-                          type="password"
                           minLength={6}
                           value={newStuPass}
                           onChange={(e) => setNewStuPass(e.target.value)}
@@ -1741,9 +2039,8 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                         <label htmlFor="m-ppass" className="block text-xs font-semibold text-slate-700 mb-1">
                           Sandi Orang Tua
                         </label>
-                        <input
+                        <PasswordInput
                           id="m-ppass"
-                          type="password"
                           minLength={6}
                           value={newParentPass}
                           onChange={(e) => setNewParentPass(e.target.value)}
@@ -1756,7 +2053,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                     <button
                       type="submit"
                       disabled={data.classes.length === 0 || savingStudent}
-                      className="w-full py-2 px-4 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-50"
+                      className="w-full py-2 px-4 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-50"
                     >
                       {savingStudent ? 'Menyimpan...' : 'Simpan Siswa Baru'}
                     </button>
@@ -1870,7 +2167,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                     <button
                       type="submit"
                       disabled={data.classes.length === 0 || data.teachers.length === 0 || savingSchedule}
-                      className="col-span-2 py-2 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-xs font-semibold rounded-md disabled:opacity-50"
+                      className="col-span-2 py-2 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-xs font-semibold rounded-md disabled:opacity-50"
                     >
                       {savingSchedule ? 'Menyimpan...' : 'Simpan Jadwal Pelajaran'}
                     </button>
@@ -2009,18 +2306,17 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                   )}
                 </section>
 
-                {/* Password Management (Admin & Users) */}
+                {/* Password Management (Admin, Users & Forgot Requests) */}
                 <div className="space-y-6">
                   <section className="bg-white border border-slate-200 rounded-lg p-6">
                     <div className="flex items-center gap-2 mb-3">
-                      <KeyRound className="w-4 h-4 text-[var(--brand-primary,#1D4ED8)]" aria-hidden="true" />
+                      <KeyRound className="w-4 h-4 text-[var(--brand-primary,#0F2A4A)]" aria-hidden="true" />
                       <h2 className="font-display font-semibold text-base text-slate-900">
                         Ubah Kata Sandi Administrator ({user.username})
                       </h2>
                     </div>
                     <form onSubmit={handleChangeAdminPassword} className="space-y-2.5">
-                      <input
-                        type="password"
+                      <PasswordInput
                         placeholder="Kata sandi saat ini"
                         aria-label="Kata sandi Admin saat ini"
                         value={adminCurrentPass}
@@ -2028,9 +2324,8 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                         className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md"
                         required
                       />
-                      <div className="grid grid-cols-2 gap-2.5">
-                        <input
-                          type="password"
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <PasswordInput
                           minLength={6}
                           placeholder="Kata sandi baru (min 6)"
                           aria-label="Kata sandi Admin baru"
@@ -2039,8 +2334,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                           className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md"
                           required
                         />
-                        <input
-                          type="password"
+                        <PasswordInput
                           minLength={6}
                           placeholder="Ulangi sandi baru"
                           aria-label="Ulangi kata sandi Admin baru"
@@ -2052,17 +2346,23 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                       </div>
                       <button
                         type="submit"
-                        className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-md"
+                        disabled={savingAdminPass}
+                        className="px-4 py-2 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-xs font-semibold rounded-md disabled:opacity-50"
                       >
-                        Perbarui Kata Sandi Admin
+                        {savingAdminPass ? 'Menyimpan...' : 'Perbarui Kata Sandi Admin'}
                       </button>
                     </form>
                   </section>
 
-                  <section className="bg-white border border-slate-200 rounded-lg p-6">
-                    <h2 className="font-display font-semibold text-base text-slate-900 mb-3">
-                      Atur Ulang Kata Sandi Pengguna
-                    </h2>
+                  <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+                    <div>
+                      <h2 className="font-display font-semibold text-base text-slate-900">
+                        Atur Ulang Kata Sandi Pengguna
+                      </h2>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Saat mengatur ulang sandi akun, permintaan lupa sandi yang menunggu untuk akun tersebut otomatis diselesaikan.
+                      </p>
+                    </div>
                     <form onSubmit={handleResetUserPassword} className="flex flex-wrap gap-2">
                       <select
                         aria-label="Pilih Pengguna"
@@ -2082,34 +2382,103 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                             ))
                         )}
                       </select>
-                      <input
-                        type="password"
-                        minLength={6}
-                        placeholder="Sandi baru (min 6)"
-                        aria-label="Kata sandi baru pengguna"
-                        value={resetPassValue}
-                        onChange={(e) => setResetPassValue(e.target.value)}
-                        className="w-40 px-3 py-2 text-xs border border-slate-300 rounded-md"
-                        required
-                      />
+                      <div className="w-44">
+                        <PasswordInput
+                          minLength={6}
+                          placeholder="Sandi baru (min 6)"
+                          aria-label="Kata sandi baru pengguna"
+                          value={resetPassValue}
+                          onChange={(e) => setResetPassValue(e.target.value)}
+                          className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md"
+                          required
+                        />
+                      </div>
                       <button
                         type="submit"
-                        disabled={data.users.filter((u) => u.role !== 'admin').length === 0}
-                        className="px-3.5 py-2 bg-slate-900 text-white text-xs font-semibold rounded-md disabled:opacity-50"
+                        disabled={savingReset || data.users.filter((u) => u.role !== 'admin').length === 0}
+                        className="px-3.5 py-2 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-xs font-semibold rounded-md disabled:opacity-50"
                       >
-                        Reset Sandi
+                        {savingReset ? 'Memproses...' : 'Reset Sandi'}
                       </button>
                     </form>
+
+                    {data.passwordResetRequests && data.passwordResetRequests.length > 0 && (
+                      <div className="pt-4 border-t border-slate-200 space-y-2">
+                        <div className="flex items-center justify-between text-xs font-semibold text-slate-800">
+                          <span>Permintaan Reset Kata Sandi ({data.passwordResetRequests.length})</span>
+                          {pendingResetCount > 0 && (
+                            <span className="text-amber-800 font-mono">{pendingResetCount} menunggu</span>
+                          )}
+                        </div>
+                        <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                          {data.passwordResetRequests.map((reqItem) => {
+                            const matchedUser = data.users.find(
+                              (u) =>
+                                u.role !== 'admin' &&
+                                (u.username.toLowerCase() === reqItem.identifier.toLowerCase() ||
+                                  u.nisnOrNip.toLowerCase() === reqItem.identifier.toLowerCase()),
+                            );
+                            return (
+                              <div
+                                key={reqItem.id}
+                                className="p-2.5 rounded border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs"
+                              >
+                                <div className="space-y-0.5 min-w-0">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono font-bold text-slate-900">{reqItem.identifier}</span>
+                                    {reqItem.roleHint && (
+                                      <span className="text-slate-600">({reqItem.roleHint})</span>
+                                    )}
+                                    <StatusTag status={reqItem.status} />
+                                  </div>
+                                  {reqItem.note && (
+                                    <div className="text-[11px] text-slate-600">{reqItem.note}</div>
+                                  )}
+                                  <div className="text-[11px] text-slate-500 font-mono">
+                                    {new Date(reqItem.requestedAt).toLocaleString('id-ID')}
+                                  </div>
+                                </div>
+                                {matchedUser && reqItem.status === 'Menunggu' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setResetUserId(matchedUser.id)}
+                                    className="px-2.5 py-1 rounded bg-white border border-slate-300 text-[11px] font-semibold text-slate-800 hover:bg-slate-100 shrink-0"
+                                  >
+                                    Pilih Akun Ini
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </section>
                 </div>
               </div>
 
               {/* Teachers Directory Table */}
               <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-                <div className="px-6 py-4 border-b border-slate-200">
-                  <h2 className="font-display font-semibold text-base text-slate-900">
-                    Daftar Guru Terdaftar ({data.teachers.length})
-                  </h2>
+                <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-display font-semibold text-base text-slate-900">
+                      Daftar Guru Terdaftar ({data.teachers.length})
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Data guru tersimpan otomatis dan permanen kecuali diubah atau dihapus oleh Admin.
+                    </p>
+                  </div>
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                    <input
+                      type="search"
+                      aria-label="Cari guru berdasarkan NIP, nama, atau peran"
+                      value={teacherSearch}
+                      onChange={(e) => setTeacherSearch(e.target.value)}
+                      placeholder="Cari NIP / Nama guru..."
+                      className="pl-9 pr-3 py-2 text-xs border border-slate-300 rounded-md w-56 bg-white"
+                    />
+                  </div>
                 </div>
                 {data.teachers.length === 0 ? (
                   <div className="p-6 text-sm text-slate-500">Belum ada akun guru terdaftar.</div>
@@ -2125,7 +2494,17 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200">
-                        {data.teachers.map((t) => {
+                        {data.teachers
+                          .filter((t) => {
+                            const q = teacherSearch.trim().toLowerCase();
+                            if (!q) return true;
+                            return (
+                              t.nip.toLowerCase().includes(q) ||
+                              t.name.toLowerCase().includes(q) ||
+                              t.subRole.toLowerCase().includes(q)
+                            );
+                          })
+                          .map((t) => {
                           const isEditing = editingTeacherId === t.id;
                           return (
                             <tr key={t.id} className="hover:bg-slate-50">
@@ -2247,11 +2626,93 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
 
               {/* Students Directory Table */}
               <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-                <div className="px-6 py-4 border-b border-slate-200">
-                  <h2 className="font-display font-semibold text-base text-slate-900">
-                    Daftar Siswa Terdaftar ({data.students.length})
-                  </h2>
+                <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-display font-semibold text-base text-slate-900">
+                      Daftar Siswa / Mahasiswa Terdaftar ({data.students.length})
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Periksa profil, riwayat kehadiran, dan data orang tua siswa kapan saja.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                      <input
+                        type="search"
+                        aria-label="Cari siswa berdasarkan NISN atau nama"
+                        value={studentSearch}
+                        onChange={(e) => setStudentSearch(e.target.value)}
+                        placeholder="Cari NISN / Nama siswa..."
+                        className="pl-9 pr-3 py-2 text-xs border border-slate-300 rounded-md w-52 bg-white"
+                      />
+                    </div>
+                    <select
+                      aria-label="Filter kelas siswa"
+                      value={studentClassFilter}
+                      onChange={(e) => setStudentClassFilter(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="ALL">Semua Kelas</option>
+                      {data.classes.map((c) => (
+                        <option key={c.id} value={c.id}>{c.name}</option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
+                {inspectedStudentNis && (() => {
+                  const target = data.students.find((s) => s.nis === inspectedStudentNis);
+                  if (!target) return null;
+                  const attList = data.attendances.filter((a) => a.nis === target.nis);
+                  const hadir = attList.filter((a) => a.status === 'Hadir').length;
+                  const izin = attList.filter((a) => a.status === 'Izin').length;
+                  const sakit = attList.filter((a) => a.status === 'Sakit').length;
+                  const alpa = attList.filter((a) => a.status === 'Alpa').length;
+                  const late = attList.filter((a) => (a.lateMinutes ?? 0) > 0).length;
+                  return (
+                    <div className="p-5 bg-slate-50 border-b border-slate-200 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-mono text-slate-500">
+                            NISN {target.nis} · {target.className} · Wali: {target.parentName}
+                          </div>
+                          <div className="font-display font-bold text-sm text-slate-900">
+                            Pemeriksaan Data: {target.name}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setInspectedStudentNis(null)}
+                          className="px-3 py-1 text-xs font-semibold border border-slate-300 bg-white rounded hover:bg-slate-100"
+                        >
+                          Tutup
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+                        <div className="bg-white border border-slate-200 rounded p-2.5">
+                          <div className="text-slate-500">Hadir</div>
+                          <div className="font-mono font-bold text-base text-emerald-700">{hadir}</div>
+                        </div>
+                        <div className="bg-white border border-slate-200 rounded p-2.5">
+                          <div className="text-slate-500">Terlambat</div>
+                          <div className="font-mono font-bold text-base text-amber-700">{late}</div>
+                        </div>
+                        <div className="bg-white border border-slate-200 rounded p-2.5">
+                          <div className="text-slate-500">Izin</div>
+                          <div className="font-mono font-bold text-base text-amber-700">{izin}</div>
+                        </div>
+                        <div className="bg-white border border-slate-200 rounded p-2.5">
+                          <div className="text-slate-500">Sakit</div>
+                          <div className="font-mono font-bold text-base text-amber-700">{sakit}</div>
+                        </div>
+                        <div className="bg-white border border-slate-200 rounded p-2.5">
+                          <div className="text-slate-500">Alpa</div>
+                          <div className="font-mono font-bold text-base text-red-700">{alpa}</div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
                 {data.students.length === 0 ? (
                   <div className="p-6 text-sm text-slate-500">Belum ada siswa terdaftar.</div>
                 ) : (
@@ -2267,7 +2728,19 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200">
-                        {data.students.map((st) => {
+                        {data.students
+                          .filter((st) => {
+                            if (studentClassFilter !== 'ALL' && st.classId !== studentClassFilter) return false;
+                            const q = studentSearch.trim().toLowerCase();
+                            if (!q) return true;
+                            return (
+                              st.nis.toLowerCase().includes(q) ||
+                              st.name.toLowerCase().includes(q) ||
+                              st.className.toLowerCase().includes(q) ||
+                              st.parentName.toLowerCase().includes(q)
+                            );
+                          })
+                          .map((st) => {
                           const isEditing = editingStudentNis === st.nis;
                           return (
                             <tr key={st.nis} className="hover:bg-slate-50">
@@ -2339,6 +2812,15 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                                     <>
                                       <button
                                         type="button"
+                                        onClick={() =>
+                                          setInspectedStudentNis(inspectedStudentNis === st.nis ? null : st.nis)
+                                        }
+                                        className="px-2.5 py-1 border border-slate-300 rounded text-xs hover:bg-slate-100"
+                                      >
+                                        {inspectedStudentNis === st.nis ? 'Tutup' : 'Periksa'}
+                                      </button>
+                                      <button
+                                        type="button"
                                         onClick={() => {
                                           setEditingStudentNis(st.nis);
                                           setEditStudentName(st.name);
@@ -2375,35 +2857,54 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                 )}
               </section>
               {/* Backup & Restore School Data */}
-              <section className="bg-white border border-slate-200 rounded-lg p-6 flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <h2 className="font-display font-semibold text-base text-slate-900">
-                    Cadangan &amp; Pemulihan Data Sekolah (Ekspor / Impor JSON)
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Simpan salinan seluruh akun, kelas, jadwal, presensi, perizinan, dan tugas agar data mudah dipulihkan kapan saja.
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <button
-                    type="button"
-                    onClick={handleExportBackup}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-slate-300 rounded-md bg-white hover:bg-slate-50 text-slate-800"
-                  >
-                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Unduh Cadangan Data</span>
-                  </button>
-                  <label className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white rounded-md cursor-pointer">
-                    <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Pulihkan dari Cadangan</span>
-                    <input
-                      type="file"
-                      accept=".json,application/json"
-                      aria-label="Pulihkan dari Cadangan JSON"
-                      onChange={handleImportBackup}
-                      className="sr-only"
-                    />
-                  </label>
+              <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+                {data.persistenceMode === 'tmp-ephemeral' && (
+                  <div className="p-3.5 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1">
+                    <div className="font-semibold">
+                      Penyimpanan Cloud Permanen Belum Terpasang di Server Vercel
+                    </div>
+                    <p>
+                      Saat ini server berjalan di mode sementara (<span className="font-mono">/tmp</span>). Untuk menyimpan seluruh data guru, siswa, dan presensi secara permanen saat diakses di mana saja, tambahkan variabel{' '}
+                      <span className="font-mono font-semibold">POSTGRES_URL</span> atau <span className="font-mono font-semibold">DATABASE_URL</span> (Neon/Supabase/Vercel Postgres) atau{' '}
+                      <span className="font-mono font-semibold">KV_REST_API_URL</span> di Environment Variables Vercel.
+                    </p>
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <h2 className="font-display font-semibold text-base text-slate-900">
+                      Cadangan &amp; Pemulihan Data Sekolah (Ekspor / Impor JSON)
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Simpan salinan seluruh akun, kelas, jadwal, presensi, perizinan, dan tugas agar data mudah dipulihkan kapan saja.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={handleExportBackup}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-slate-300 rounded-md bg-white hover:bg-slate-50 text-slate-800"
+                    >
+                      <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Unduh Cadangan Data</span>
+                    </button>
+                    <label
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white rounded-md cursor-pointer ${
+                        restoringBackup ? 'opacity-50 pointer-events-none' : ''
+                      }`}
+                    >
+                      <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{restoringBackup ? 'Memulihkan...' : 'Pulihkan dari Cadangan'}</span>
+                      <input
+                        type="file"
+                        accept=".json,application/json"
+                        aria-label="Pulihkan dari Cadangan JSON"
+                        disabled={restoringBackup}
+                        onChange={handleImportBackup}
+                        className="sr-only"
+                      />
+                    </label>
+                  </div>
                 </div>
               </section>
             </div>
@@ -2464,7 +2965,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                         ]),
                       )
                     }
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white rounded-md"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white rounded-md"
                   >
                     <Download className="w-3.5 h-3.5" aria-hidden="true" />
                     <span>Unduh CSV</span>

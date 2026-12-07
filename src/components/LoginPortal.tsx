@@ -11,7 +11,7 @@ import {
 import { apiRequest, setAuthToken } from '../api/client.ts';
 import type { PublicUser } from '../shared/types.ts';
 import { AcademicCrest } from './AcademicLogo.tsx';
-import { useBranding } from './BrandContext.tsx';
+import { DEFAULT_BRANDING, useBranding } from './BrandContext.tsx';
 
 interface LoginResponse {
   token: string;
@@ -30,8 +30,17 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
+  // Forgot password state
+  const [forgotOpen, setForgotOpen] = useState(false);
+  const [forgotIdentifier, setForgotIdentifier] = useState('');
+  const [forgotRole, setForgotRole] = useState('Siswa');
+  const [forgotNote, setForgotNote] = useState('');
+  const [forgotLoading, setForgotLoading] = useState(false);
+  const [forgotFeedback, setForgotFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
   async function handleLoginSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (loading) return;
     setError('');
     if (!identifier.trim() || !password) {
       setError('Masukkan NISN / NIP / ID Pengguna dan kata sandi.');
@@ -52,8 +61,49 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
     }
   }
 
+  async function handleForgotSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (forgotLoading) return;
+    setForgotFeedback(null);
+    if (forgotIdentifier.trim().length < 3) {
+      setForgotFeedback({
+        type: 'err',
+        text: 'Masukkan NISN, NIP, atau ID Pengguna Anda (minimal 3 karakter).',
+      });
+      return;
+    }
+    setForgotLoading(true);
+    try {
+      const res = await apiRequest<{ message: string }>('/api/auth/forgot-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          identifier: forgotIdentifier.trim(),
+          roleHint: forgotRole,
+          note: forgotNote.trim(),
+        }),
+      });
+      setForgotFeedback({ type: 'ok', text: res.message });
+      setForgotNote('');
+    } catch (err) {
+      setForgotFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal mengirim permintaan reset kata sandi.',
+      });
+    } finally {
+      setForgotLoading(false);
+    }
+  }
+
+  const heroBgUrl = branding.heroBackgroundUrl ?? '';
+  const isGradientHeroBg = heroBgUrl === 'none';
+  const resolvedHeroImgSrc =
+    heroBgUrl && heroBgUrl !== 'none'
+      ? heroBgUrl
+      : '/src/assets/images/campus_portal_hero_1796636306839.jpg';
+  const heroDescriptionText = branding.heroDescription || DEFAULT_BRANDING.heroDescription;
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#F4F6F9]">
+    <div className="min-h-screen flex flex-col bg-[var(--brand-bg,#F4F6F9)]">
       {/* Top Academic Bar (3-zone contract) */}
       <header className="bg-[var(--brand-sidebar,#0F2A4A)] text-white border-b border-slate-800">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3.5 flex items-center justify-between gap-8">
@@ -73,7 +123,7 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
             </a>
           </nav>
 
-          <div className="text-xs text-slate-300 whitespace-nowrap shrink-0">
+          <div className="text-xs text-slate-200 whitespace-nowrap shrink-0">
             {branding.academicTerm}
           </div>
         </div>
@@ -83,14 +133,33 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
         {/* Left: Campus Banner & Role Architecture */}
         <div className="lg:col-span-7 space-y-6">
-          <div className="relative rounded-lg overflow-hidden border border-slate-200 bg-slate-900">
-            <img
-              src="/src/assets/images/campus_portal_hero_1796636306839.jpg"
-              alt="Gedung Kampus dan Lingkungan Sekolah"
-              referrerPolicy="no-referrer"
-              className="w-full h-64 sm:h-80 object-cover"
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-slate-950/95 via-slate-950/65 to-slate-950/15 flex flex-col justify-end p-6">
+          <div
+            className="relative rounded-lg overflow-hidden border border-slate-200 bg-[var(--brand-sidebar,#0F2A4A)]"
+            style={
+              isGradientHeroBg
+                ? {
+                    background: `linear-gradient(135deg, ${branding.sidebarColor || '#0F2A4A'} 0%, ${branding.primaryColor || '#0F2A4A'} 100%)`,
+                  }
+                : undefined
+            }
+          >
+            {isGradientHeroBg ? (
+              <div className="w-full h-64 sm:h-80" aria-hidden="true" />
+            ) : (
+              <img
+                src={resolvedHeroImgSrc}
+                alt={`Latar Belakang ${branding.schoolName}`}
+                referrerPolicy="no-referrer"
+                className="w-full h-64 sm:h-80 object-cover"
+              />
+            )}
+            <div
+              className={`absolute inset-0 flex flex-col justify-end p-6 ${
+                isGradientHeroBg
+                  ? 'bg-gradient-to-t from-slate-950/60 via-slate-950/20 to-transparent'
+                  : 'bg-gradient-to-t from-slate-950/95 via-slate-950/65 to-slate-950/15'
+              }`}
+            >
               <div className="text-xs font-medium text-amber-300 mb-1.5">
                 {branding.schoolName} · Portal Akademik Terpadu
               </div>
@@ -98,8 +167,7 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
                 {branding.heroHeadline}
               </h1>
               <p className="text-sm text-slate-200 mt-2 max-w-xl leading-relaxed">
-                Sistem terpadu bergaya E-Learning untuk presensi QR &amp; radius lokasi sekolah,
-                pengajuan izin digital, notifikasi orang tua, pembinaan BK, serta pre-test dan pengumpulan tugas.
+                {heroDescriptionText}
               </p>
             </div>
           </div>
@@ -111,7 +179,7 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
               <div className="p-4 rounded-md bg-slate-50 border border-slate-200">
                 <div className="flex items-center gap-2 font-semibold text-slate-900 mb-1">
-                  <BookOpen className="w-4 h-4 text-[var(--brand-primary,#1D4ED8)]" aria-hidden="true" />
+                  <BookOpen className="w-4 h-4 text-[var(--brand-primary,#0F2A4A)]" aria-hidden="true" />
                   <span>Siswa / Mahasiswa</span>
                 </div>
                 <p className="text-slate-600 text-xs leading-relaxed">
@@ -122,7 +190,7 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
 
               <div className="p-4 rounded-md bg-slate-50 border border-slate-200">
                 <div className="flex items-center gap-2 font-semibold text-slate-900 mb-1">
-                  <UserCheck className="w-4 h-4 text-[var(--brand-primary,#1D4ED8)]" aria-hidden="true" />
+                  <UserCheck className="w-4 h-4 text-[var(--brand-primary,#0F2A4A)]" aria-hidden="true" />
                   <span>Guru, Wali Kelas &amp; Piket/BK</span>
                 </div>
                 <p className="text-slate-600 text-xs leading-relaxed">
@@ -133,7 +201,7 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
 
               <div className="p-4 rounded-md bg-slate-50 border border-slate-200">
                 <div className="flex items-center gap-2 font-semibold text-slate-900 mb-1">
-                  <Users className="w-4 h-4 text-[var(--brand-primary,#1D4ED8)]" aria-hidden="true" />
+                  <Users className="w-4 h-4 text-[var(--brand-primary,#0F2A4A)]" aria-hidden="true" />
                   <span>Orang Tua / Wali</span>
                 </div>
                 <p className="text-slate-600 text-xs leading-relaxed">
@@ -144,7 +212,7 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
 
               <div className="p-4 rounded-md bg-slate-50 border border-slate-200">
                 <div className="flex items-center gap-2 font-semibold text-slate-900 mb-1">
-                  <ShieldCheck className="w-4 h-4 text-[var(--brand-primary,#1D4ED8)]" aria-hidden="true" />
+                  <ShieldCheck className="w-4 h-4 text-[var(--brand-primary,#0F2A4A)]" aria-hidden="true" />
                   <span>Admin Sekolah</span>
                 </div>
                 <p className="text-slate-600 text-xs leading-relaxed">
@@ -161,7 +229,7 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
             </h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs text-slate-600">
               <div className="p-3 bg-slate-50 border border-slate-200 rounded">
-                1. Presensi siswa memvalidasi QR / sandi acak 30 detik dan batas radius sekolah.
+                1. Presensi siswa memvalidasi QR / sandi acak 30 detik, jam jadwal, dan batas radius sekolah.
               </div>
               <div className="p-3 bg-slate-50 border border-slate-200 rounded">
                 2. Koreksi presensi guru berlaku sampai pukul 23:59 hari yang sama.
@@ -184,11 +252,11 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
                 <h2 className="font-display font-bold text-lg text-slate-900">
                   Masuk Portal Akademik
                 </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <p className="text-xs text-slate-600 mt-0.5">
                   Gunakan NISN, NIP, atau ID Pengguna terdaftar
                 </p>
               </div>
-              <Lock className="w-5 h-5 text-[var(--brand-primary,#1D4ED8)] shrink-0" aria-hidden="true" />
+              <Lock className="w-5 h-5 text-[var(--brand-primary,#0F2A4A)] shrink-0" aria-hidden="true" />
             </div>
 
             {error && (
@@ -214,19 +282,34 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
                   placeholder="Masukkan NISN, NIP, atau ID Pengguna"
-                  className="w-full px-3.5 py-2.5 text-sm font-mono border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary,#1D4ED8)]"
+                  className="w-full px-3.5 py-2.5 text-sm font-mono border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary,#0F2A4A)]"
                   autoComplete="username"
                   required
                 />
               </div>
 
               <div>
-                <label
-                  htmlFor="login-password"
-                  className="block text-xs font-semibold text-slate-700 mb-1.5"
-                >
-                  Kata Sandi
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label
+                    htmlFor="login-password"
+                    className="block text-xs font-semibold text-slate-700"
+                  >
+                    Kata Sandi
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setForgotOpen((prev) => !prev);
+                      setForgotFeedback(null);
+                      if (!forgotIdentifier && identifier.trim()) {
+                        setForgotIdentifier(identifier.trim());
+                      }
+                    }}
+                    className="text-xs font-semibold text-[var(--brand-primary,#0F2A4A)] hover:underline"
+                  >
+                    {forgotOpen ? 'Tutup Lupa Sandi' : 'Lupa Kata Sandi?'}
+                  </button>
+                </div>
                 <div className="relative">
                   <input
                     id="login-password"
@@ -234,7 +317,7 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Masukkan kata sandi"
-                    className="w-full px-3.5 py-2.5 pr-10 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary,#1D4ED8)]"
+                    className="w-full px-3.5 py-2.5 pr-10 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary,#0F2A4A)]"
                     autoComplete="current-password"
                     required
                   />
@@ -242,7 +325,7 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
                     type="button"
                     aria-label={showPassword ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi'}
                     onClick={() => setShowPassword((prev) => !prev)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-slate-700"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-600 hover:text-slate-900"
                   >
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
@@ -252,20 +335,109 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
               <button
                 type="submit"
                 disabled={loading}
-                className="w-full py-2.5 px-4 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md transition-colors disabled:opacity-60"
+                className="w-full py-2.5 px-4 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md transition-colors disabled:opacity-60"
               >
                 {loading ? 'Memverifikasi...' : 'Masuk ke Portal'}
               </button>
             </form>
 
-            <div className="mt-5 pt-4 border-t border-slate-200 text-xs text-slate-500 leading-relaxed">
+            {forgotOpen && (
+              <div className="mt-5 pt-4 border-t border-slate-200 space-y-3">
+                <div>
+                  <h3 className="text-xs font-bold text-slate-900">
+                    Ajukan Reset Kata Sandi ke Admin Sekolah
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Permintaan Anda akan muncul di panel Administrator agar kata sandi segera diatur ulang.
+                  </p>
+                </div>
+
+                {forgotFeedback && (
+                  <div
+                    role="status"
+                    className={`p-3 rounded-md border text-xs ${
+                      forgotFeedback.type === 'ok'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-red-50 border-red-200 text-red-800'
+                    }`}
+                  >
+                    {forgotFeedback.text}
+                  </div>
+                )}
+
+                <form onSubmit={handleForgotSubmit} className="space-y-3">
+                  <div>
+                    <label
+                      htmlFor="forgot-identifier"
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      NISN / NIP / ID Pengguna
+                    </label>
+                    <input
+                      id="forgot-identifier"
+                      type="text"
+                      value={forgotIdentifier}
+                      onChange={(e) => setForgotIdentifier(e.target.value)}
+                      placeholder="Contoh: 20261001"
+                      className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                      required
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label
+                        htmlFor="forgot-role"
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Peran Akun
+                      </label>
+                      <select
+                        id="forgot-role"
+                        value={forgotRole}
+                        onChange={(e) => setForgotRole(e.target.value)}
+                        className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md bg-white"
+                      >
+                        <option value="Siswa">Siswa</option>
+                        <option value="Guru">Guru / Wali Kelas / BK</option>
+                        <option value="Orang Tua">Orang Tua / Wali</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="forgot-note"
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        Keterangan Singkat
+                      </label>
+                      <input
+                        id="forgot-note"
+                        type="text"
+                        value={forgotNote}
+                        onChange={(e) => setForgotNote(e.target.value)}
+                        placeholder="Kelas / kontak wali"
+                        className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={forgotLoading}
+                    className="w-full py-2 px-3 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-md disabled:opacity-60"
+                  >
+                    {forgotLoading ? 'Mengirim Permintaan...' : 'Kirim Permintaan Reset Sandi'}
+                  </button>
+                </form>
+              </div>
+            )}
+
+            <div className="mt-5 pt-4 border-t border-slate-200 text-xs text-slate-600 leading-relaxed">
               Akses akun siswa, guru, dan orang tua dikelola langsung oleh Administrator sekolah melalui portal manajemen data induk.
             </div>
           </div>
         </div>
       </main>
 
-      <footer className="bg-white border-t border-slate-200 py-4 px-4 sm:px-6 text-center text-xs text-slate-500">
+      <footer className="bg-white border-t border-slate-200 py-4 px-4 sm:px-6 text-center text-xs text-slate-600">
         {branding.portalTitle} · {branding.schoolName}
       </footer>
     </div>

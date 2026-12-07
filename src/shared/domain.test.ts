@@ -19,6 +19,8 @@ import {
   formatTimerSeconds,
   computePretestRemainingSeconds,
   parseGeminiQuestionsPayload,
+  sanitizePlainText,
+  checkAttendanceScheduleTime,
 } from './domain.ts';
 import type { AttendanceRecord, PretestQuestion, QrAttendanceSession } from './types.ts';
 
@@ -200,4 +202,28 @@ test('pretest timer helpers, hex color validator, and Gemini question parser wor
 
   assert.throws(() => parseGeminiQuestionsPayload('not json'));
   assert.throws(() => parseGeminiQuestionsPayload('{"questions":[]}'));
+});
+
+test('sanitizePlainText removes script/HTML/XSS payloads and preserves safe text', () => {
+  assert.equal(sanitizePlainText('  <script>alert(1)</script>Budi Santoso  '), 'Budi Santoso');
+  assert.equal(sanitizePlainText('<b>Demam</b> tinggi &amp; batuk'), 'Demam tinggi &amp; batuk');
+  assert.equal(sanitizePlainText('javascript:alert(1) izin keluar'), 'alert(1) izin keluar');
+  assert.equal(sanitizePlainText(12345 as unknown), '');
+  assert.equal(sanitizePlainText('abcdef', 4), 'abcd');
+});
+
+test('checkAttendanceScheduleTime detects on-time, grace period, and late check-ins', () => {
+  // 07:40 WIB (UTC 00:40) is within 15m grace of 07:30 - 09:00
+  const onTimeDate = new Date('2026-12-07T00:40:00Z');
+  const onTimeRes = checkAttendanceScheduleTime('07:30 - 09:00', onTimeDate, 'Asia/Jakarta', 15);
+  assert.equal(onTimeRes.serverTimeFormatted, '07:40');
+  assert.equal(onTimeRes.isLate, false);
+  assert.equal(onTimeRes.lateMinutes, 0);
+
+  // 08:00 WIB (UTC 01:00) is 30m after 07:30 -> late
+  const lateDate = new Date('2026-12-07T01:00:00Z');
+  const lateRes = checkAttendanceScheduleTime('07:30 - 09:00', lateDate, 'Asia/Jakarta', 15);
+  assert.equal(lateRes.serverTimeFormatted, '08:00');
+  assert.equal(lateRes.isLate, true);
+  assert.equal(lateRes.lateMinutes, 30);
 });

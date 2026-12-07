@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { apiRequest, setAuthToken } from './api/client.ts';
+import { apiRequest, clearStoredTabs, setAuthToken } from './api/client.ts';
 import { AdminWorkspace } from './components/AdminWorkspace.tsx';
 import { BrandProvider, DEFAULT_BRANDING } from './components/BrandContext.tsx';
 import { LoginPortal } from './components/LoginPortal.tsx';
@@ -55,8 +55,9 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.style.setProperty('--brand-primary', branding.primaryColor || '#1D4ED8');
+    document.documentElement.style.setProperty('--brand-primary', branding.primaryColor || '#0F2A4A');
     document.documentElement.style.setProperty('--brand-sidebar', branding.sidebarColor || '#0F2A4A');
+    document.documentElement.style.setProperty('--brand-bg', branding.pageBackgroundColor || '#F4F6F9');
     document.title = `${branding.portalTitle} — ${branding.schoolName}`;
   }, [branding]);
 
@@ -86,13 +87,14 @@ export default function App() {
       // Ignore network errors on logout
     }
     setAuthToken(null);
+    clearStoredTabs();
     setUser(null);
   }
 
   let content = <LoginPortal onAuthenticated={handleAuthenticated} />;
   if (checkingSession) {
     content = (
-      <div className="min-h-screen bg-[#F4F6F9] flex items-center justify-center p-6">
+      <div className="min-h-screen bg-[var(--brand-bg,#F4F6F9)] flex items-center justify-center p-6">
         <div className="bg-white border border-slate-200 rounded-lg px-6 py-4 text-sm text-slate-600 shadow-xs">
           Memulihkan sesi portal akademik...
         </div>

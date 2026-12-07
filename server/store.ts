@@ -40,6 +40,24 @@ const BLOCKED_UPLOAD_EXTENSIONS = new Set([
   '.msi',
   '.ps1',
   '.vbs',
+  '.bat',
+]);
+
+const ALLOWED_UPLOAD_EXTENSIONS = new Set([
+  '.pdf',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.svg',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+  '.txt',
+  '.zip',
 ]);
 
 export interface RedisRestConfig {
@@ -77,6 +95,9 @@ export function getPostgresUrl(): string | null {
     process.env.POSTGRES_URL ||
     process.env.DATABASE_URL ||
     process.env.POSTGRES_PRISMA_URL ||
+    process.env.POSTGRES_URL_NON_POOLING ||
+    process.env.NEON_DATABASE_URL ||
+    process.env.SUPABASE_DB_URL ||
     ''
   ).trim();
   if (!raw || /^MY_/i.test(raw)) return null;
@@ -122,6 +143,15 @@ async function ensurePgTable(pool: Pool): Promise<void> {
       value TEXT NOT NULL,
       expires_at BIGINT
     )
+  `);
+  await pool.query(`
+    DO $$
+    BEGIN
+      REVOKE ALL ON TABLE siakad_kv FROM PUBLIC;
+      ALTER TABLE siakad_kv ENABLE ROW LEVEL SECURITY;
+    EXCEPTION WHEN insufficient_privilege THEN
+      NULL;
+    END $$;
   `);
   pgSchemaReady = true;
 }
@@ -338,7 +368,11 @@ export function createInitialSeed(): SchoolDatabase {
       academicTerm: 'Semester Gasal 2026/2027',
       portalTitle: 'SIAKAD E-Learning',
       heroHeadline: 'Portal Presensi, Perizinan & Pembelajaran Digital',
-      primaryColor: '#1D4ED8',
+      heroDescription:
+        'Sistem terpadu bergaya E-Learning untuk presensi QR & radius lokasi sekolah, pengajuan izin digital, notifikasi orang tua, pembinaan BK, serta pre-test dan pengumpulan tugas.',
+      heroBackgroundUrl: '',
+      pageBackgroundColor: '#F4F6F9',
+      primaryColor: '#0F2A4A',
       sidebarColor: '#0F2A4A',
       logoUrl: '',
       latitude: -7.7872,
@@ -361,6 +395,7 @@ export function createInitialSeed(): SchoolDatabase {
     announcements: [],
     tasks: [],
     submissions: [],
+    passwordResetRequests: [],
   };
 }
 
@@ -384,6 +419,7 @@ export function normalizeDb(parsed: Partial<SchoolDatabase>): SchoolDatabase {
     announcements: Array.isArray(parsed.announcements) ? parsed.announcements : [],
     tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
     submissions: Array.isArray(parsed.submissions) ? parsed.submissions : [],
+    passwordResetRequests: Array.isArray(parsed.passwordResetRequests) ? parsed.passwordResetRequests : [],
   };
 
   const hasAdmin = normalized.users.some((u) => u.role === 'admin' && u.active);
@@ -434,20 +470,33 @@ export async function ensureStoreReady(): Promise<SchoolDatabase> {
       }
     }
 
-    try {
-      const raw = await cloudGet(REDIS_DB_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<SchoolDatabase>;
-        cachedDb = normalizeDb(parsed);
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const raw = await cloudGet(REDIS_DB_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<SchoolDatabase>;
+          cachedDb = normalizeDb(parsed);
+          return cachedDb;
+        }
+        const seed = createInitialSeed();
+        await cloudSet(REDIS_DB_KEY, JSON.stringify(seed));
+        cachedDb = seed;
         return cachedDb;
+      } catch (err) {
+        lastErr = err;
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
       }
-      const seed = createInitialSeed();
-      await cloudSet(REDIS_DB_KEY, JSON.stringify(seed));
-      cachedDb = seed;
-      return cachedDb;
-    } catch {
-      // Fall back to local/tmp file if cloud DB is temporarily unreachable
     }
+
+    if (cachedDb) {
+      return cachedDb;
+    }
+    throw lastErr instanceof Error
+      ? lastErr
+      : new Error('Gagal terhubung ke database permanen.');
   } else if (!sharedSecretInitialized && !(process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16)) {
     try {
       const { dataDir } = ensureDirs();
@@ -550,8 +599,8 @@ export function validateAndDecodeUpload(
   const safeBase =
     path.basename(originalName).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'lampiran.bin';
   const ext = path.extname(safeBase).toLowerCase();
-  if (BLOCKED_UPLOAD_EXTENSIONS.has(ext)) {
-    throw new Error(`Jenis berkas ${ext} tidak diizinkan demi keamanan.`);
+  if (BLOCKED_UPLOAD_EXTENSIONS.has(ext) || !ALLOWED_UPLOAD_EXTENSIONS.has(ext)) {
+    throw new Error(`Jenis berkas ${ext || '(tanpa ekstensi)'} tidak diizinkan demi keamanan.`);
   }
 
   const storedFileName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}-${safeBase}`;

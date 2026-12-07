@@ -34,6 +34,7 @@ import { generatePretestFromMaterial } from './gemini.ts';
 import {
   buildQrPayload,
   canTeacherEditAttendance,
+  checkAttendanceScheduleTime,
   checkSchoolRadius,
   computeClassRecap,
   computeStudentAttendanceSummary,
@@ -46,6 +47,7 @@ import {
   isValidCoordinate,
   parseQrPayload,
   QR_ROTATION_INTERVAL_MS,
+  sanitizePlainText,
   validateLeaveSubmission,
   verifyQrOrCodeInput,
 } from '../src/shared/domain.ts';
@@ -54,19 +56,29 @@ import type {
   AnnouncementItem,
   AttendanceStatus,
   LearningTask,
+  ParentRecord,
+  PasswordResetRequest,
   PortalBranding,
   PretestQuestion,
   QrAttendanceSession,
+  SchoolDatabase,
+  StudentRecord,
   TaskSubmission,
   UserRole,
 } from '../src/shared/types.ts';
 
 const QR_SIGNING_SECRET = crypto.randomBytes(32);
 const loginRateLimiter = new LoginRateLimiter();
+const forgotPasswordRateLimiter = new LoginRateLimiter();
+const passwordChangeLimiter = new LoginRateLimiter();
+
+function getSchoolTimeZone(): string {
+  const configuredTz = (process.env.SCHOOL_TIMEZONE ?? '').trim();
+  return configuredTz || 'Asia/Jakarta';
+}
 
 function getSchoolTodayYmd(now: Date = new Date()): string {
-  const configuredTz = (process.env.SCHOOL_TIMEZONE ?? '').trim();
-  const tz = configuredTz || (isServerlessRuntime() ? 'Asia/Jakarta' : '');
+  const tz = getSchoolTimeZone();
   if (tz) {
     try {
       return new Intl.DateTimeFormat('en-CA', {
@@ -80,6 +92,24 @@ function getSchoolTodayYmd(now: Date = new Date()): string {
     }
   }
   return formatLocalYmd(now);
+}
+
+function findParentsForStudent(db: SchoolDatabase, student: StudentRecord): ParentRecord[] {
+  const seenUserIds = new Set<string>();
+  const matched: ParentRecord[] = [];
+  for (const parent of db.parents) {
+    if (parent.id === student.parentId || parent.childNisList.includes(student.nis)) {
+      if (seenUserIds.has(parent.userId)) continue;
+      const parentAccount = db.users.find(
+        (u) => u.id === parent.userId && u.role === 'orang_tua' && u.active,
+      );
+      if (parentAccount) {
+        seenUserIds.add(parent.userId);
+        matched.push(parent);
+      }
+    }
+  }
+  return matched;
 }
 
 function makeQrSessionKey(scheduleId: string, date: string): string {
@@ -119,7 +149,12 @@ function pickPublicBranding(settings: PortalBranding): PortalBranding {
     academicTerm: settings.academicTerm,
     portalTitle: settings.portalTitle || 'SIAKAD E-Learning',
     heroHeadline: settings.heroHeadline || 'Portal Presensi, Perizinan & Pembelajaran Digital',
-    primaryColor: settings.primaryColor || '#1D4ED8',
+    heroDescription:
+      settings.heroDescription ||
+      'Sistem terpadu bergaya E-Learning untuk presensi QR & radius lokasi sekolah, pengajuan izin digital, notifikasi orang tua, pembinaan BK, serta pre-test dan pengumpulan tugas.',
+    heroBackgroundUrl: settings.heroBackgroundUrl ?? '',
+    pageBackgroundColor: settings.pageBackgroundColor || '#F4F6F9',
+    primaryColor: settings.primaryColor || '#0F2A4A',
     sidebarColor: settings.sidebarColor || '#0F2A4A',
     logoUrl: settings.logoUrl || '',
   };
@@ -152,9 +187,17 @@ export function createApiApp(): express.Express {
   });
 
   // Ensure persistent/cloud store & runtime secret are ready for every API request
-  app.use('/api', asyncHandler(async (_req, _res, next) => {
-    await ensureStoreReady();
-    next();
+  app.use('/api', asyncHandler(async (_req, res, next) => {
+    try {
+      await ensureStoreReady();
+      next();
+    } catch (err) {
+      console.error('Store initialization error:', err);
+      if (res.headersSent) return;
+      res.status(503).json({
+        error: 'Koneksi ke database permanen sedang bermasalah. Silakan coba lagi sesaat.',
+      });
+    }
   }));
 
   // Public health check endpoint
@@ -173,14 +216,40 @@ export function createApiApp(): express.Express {
   });
 
   app.get('/api/public/logo/:filename', asyncHandler(async (req, res) => {
-    const requested = String(req.params.filename || '');
+    const requested = path.basename(String(req.params.filename || ''));
     if (!/\.(png|jpe?g|webp|svg)$/i.test(requested)) {
       res.status(400).json({ error: 'Format logo tidak diizinkan.' });
+      return;
+    }
+    const db = getDb();
+    if (db.settings.logoUrl !== `/api/public/logo/${requested}`) {
+      res.status(403).json({ error: 'Akses ditolak: berkas bukan logo portal aktif.' });
       return;
     }
     const buf = await readSafeUploadBufferAsync(requested);
     if (!buf) {
       res.status(404).json({ error: 'Logo tidak ditemukan.' });
+      return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', inferMimeFromFilename(requested));
+    res.send(buf);
+  }));
+
+  app.get('/api/public/background/:filename', asyncHandler(async (req, res) => {
+    const requested = path.basename(String(req.params.filename || ''));
+    if (!/\.(png|jpe?g|webp|svg)$/i.test(requested)) {
+      res.status(400).json({ error: 'Format gambar latar belakang tidak diizinkan.' });
+      return;
+    }
+    const db = getDb();
+    if (db.settings.heroBackgroundUrl !== `/api/public/background/${requested}`) {
+      res.status(403).json({ error: 'Akses ditolak: berkas bukan latar belakang portal aktif.' });
+      return;
+    }
+    const buf = await readSafeUploadBufferAsync(requested);
+    if (!buf) {
+      res.status(404).json({ error: 'Gambar latar belakang tidak ditemukan.' });
       return;
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -322,7 +391,82 @@ export function createApiApp(): express.Express {
     res.json({ user: toPublicUser(db, user) });
   });
 
-  // Change password (all roles, especially Siswa who can edit sandi login)
+  // Forgot password request (rate-limited, forwarded to school Administrator, no account enumeration)
+  app.post('/api/auth/forgot-password', asyncHandler(async (req, res) => {
+    const { identifier, roleHint, note } = (req.body ?? {}) as {
+      identifier?: string;
+      roleHint?: string;
+      note?: string;
+    };
+
+    const rateKey = `forgot:${req.ip || 'unknown'}`;
+    const limitStatus = forgotPasswordRateLimiter.isBlocked(rateKey);
+    if (limitStatus.blocked) {
+      res.setHeader('Retry-After', String(limitStatus.retryAfterSeconds));
+      res.status(429).json({
+        error: `Terlalu banyak permintaan reset sandi. Coba lagi dalam ${Math.ceil(limitStatus.retryAfterSeconds / 60)} menit.`,
+      });
+      return;
+    }
+
+    const cleanId = sanitizePlainText(identifier, 64);
+    if (cleanId.length < 2) {
+      res.status(400).json({ error: 'Masukkan NISN, NIP, atau ID Pengguna yang valid.' });
+      return;
+    }
+
+    forgotPasswordRateLimiter.recordFailure(rateKey);
+
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+    const cleanRoleHint = sanitizePlainText(roleHint, 40);
+    const cleanNote = sanitizePlainText(note, 240);
+
+    db.passwordResetRequests = db.passwordResetRequests ?? [];
+    const recentDup = db.passwordResetRequests.find(
+      (r) =>
+        r.status === 'Menunggu' &&
+        r.identifier.toLowerCase() === cleanId.toLowerCase() &&
+        Date.now() - Date.parse(r.requestedAt) < 120_000,
+    );
+
+    if (!recentDup) {
+      const resetReq: PasswordResetRequest = {
+        id: makeId('pwr'),
+        identifier: cleanId,
+        roleHint: cleanRoleHint || undefined,
+        note: cleanNote || undefined,
+        status: 'Menunggu',
+        requestedAt: nowIso,
+      };
+      db.passwordResetRequests.unshift(resetReq);
+      if (db.passwordResetRequests.length > 100) {
+        db.passwordResetRequests = db.passwordResetRequests.slice(0, 100);
+      }
+
+      const admins = db.users.filter((u) => u.role === 'admin' && u.active);
+      for (const admin of admins) {
+        db.notifications.push({
+          id: makeId('notif'),
+          recipientUserId: admin.id,
+          title: 'Permintaan Reset Kata Sandi',
+          message: `ID Pengguna "${cleanId}"${cleanRoleHint ? ` (${cleanRoleHint})` : ''} mengajukan reset kata sandi.${cleanNote ? ` Catatan: ${cleanNote}` : ''}`,
+          type: 'izin',
+          read: false,
+          createdAt: nowIso,
+        });
+      }
+      await saveDbAsync(db);
+    }
+
+    res.json({
+      ok: true,
+      message:
+        'Permintaan reset kata sandi telah dicatat dan diteruskan ke Administrator Sekolah. Silakan hubungi Admin atau Tata Usaha untuk menerima sandi baru Anda.',
+    });
+  }));
+
+  // Change password (all roles, rate-limited against brute-force guessing)
   app.post('/api/auth/change-password', requireAuth(), asyncHandler(async (req: AuthenticatedRequest, res) => {
     const { currentPassword, newPassword } = req.body as {
       currentPassword?: string;
@@ -335,6 +479,16 @@ export function createApiApp(): express.Express {
     }
     if (newPassword.trim().length < 6) {
       res.status(400).json({ error: 'Kata sandi baru minimal 6 karakter.' });
+      return;
+    }
+
+    const rateKey = `chpw:${req.authUser!.userId}`;
+    const limitStatus = passwordChangeLimiter.isBlocked(rateKey);
+    if (limitStatus.blocked) {
+      res.setHeader('Retry-After', String(limitStatus.retryAfterSeconds));
+      res.status(429).json({
+        error: `Terlalu banyak percobaan ubah kata sandi. Coba lagi dalam ${Math.ceil(limitStatus.retryAfterSeconds / 60)} menit.`,
+      });
       return;
     }
 
@@ -351,10 +505,12 @@ export function createApiApp(): express.Express {
     }
 
     if (!verifyPassword(currentPassword, user.passwordHash)) {
+      passwordChangeLimiter.recordFailure(rateKey);
       res.status(400).json({ error: 'Kata sandi lama tidak cocok.' });
       return;
     }
 
+    passwordChangeLimiter.clear(rateKey);
     user.passwordHash = hashPassword(newPassword.trim());
     await saveDbAsync(db);
     res.json({ ok: true, message: 'Kata sandi berhasil diperbarui.' });
@@ -390,12 +546,15 @@ export function createApiApp(): express.Express {
       return;
     }
 
+    const safeSchoolName = sanitizePlainText(schoolName, 120);
+    const safeTerm = sanitizePlainText(academicTerm, 80);
+
     const db = getDb();
     const adminUser = db.users.find((u) => u.id === req.authUser!.userId);
     db.settings = {
       ...db.settings,
-      schoolName: typeof schoolName === 'string' && schoolName.trim() ? schoolName.trim() : db.settings.schoolName,
-      academicTerm: typeof academicTerm === 'string' && academicTerm.trim() ? academicTerm.trim() : db.settings.academicTerm,
+      schoolName: safeSchoolName || db.settings.schoolName,
+      academicTerm: safeTerm || db.settings.academicTerm,
       latitude: lat,
       longitude: lon,
       radiusMeters: Math.round(rad),
@@ -407,28 +566,40 @@ export function createApiApp(): express.Express {
     res.json({ settings: db.settings });
   }));
 
-  // Admin: update portal appearance, colors, and custom school logo
+  // Admin: update portal appearance, colors, backgrounds, and custom school logo
   app.put('/api/admin/settings/appearance', requireAuth('admin'), asyncHandler(async (req: AuthenticatedRequest, res) => {
     const {
       portalTitle,
       heroHeadline,
+      heroDescription,
       schoolName,
       academicTerm,
       primaryColor,
       sidebarColor,
+      pageBackgroundColor,
       logoName,
       logoBase64,
       resetLogo,
+      heroBgName,
+      heroBgBase64,
+      resetHeroBackground,
+      useGradientHeroBackground,
     } = req.body as {
       portalTitle?: string;
       heroHeadline?: string;
+      heroDescription?: string;
       schoolName?: string;
       academicTerm?: string;
       primaryColor?: string;
       sidebarColor?: string;
+      pageBackgroundColor?: string;
       logoName?: string;
       logoBase64?: string;
       resetLogo?: boolean;
+      heroBgName?: string;
+      heroBgBase64?: string;
+      resetHeroBackground?: boolean;
+      useGradientHeroBackground?: boolean;
     };
 
     const db = getDb();
@@ -440,6 +611,10 @@ export function createApiApp(): express.Express {
     }
     if (sidebarColor && !isHexColor(sidebarColor)) {
       res.status(400).json({ error: 'Warna sidebar harus format hex valid (misal #0F2A4A).' });
+      return;
+    }
+    if (pageBackgroundColor && !isHexColor(pageBackgroundColor)) {
+      res.status(400).json({ error: 'Warna latar belakang harus format hex valid (misal #F4F6F9).' });
       return;
     }
 
@@ -460,12 +635,40 @@ export function createApiApp(): express.Express {
       }
     }
 
+    let nextHeroBgUrl = db.settings.heroBackgroundUrl ?? '';
+    if (resetHeroBackground) {
+      nextHeroBgUrl = '';
+    } else if (useGradientHeroBackground) {
+      nextHeroBgUrl = 'none';
+    } else if (heroBgName && heroBgBase64) {
+      if (!/\.(png|jpe?g|webp|svg)$/i.test(heroBgName)) {
+        res.status(400).json({ error: 'Gambar latar belakang harus berformat PNG, JPG, WEBP, atau SVG.' });
+        return;
+      }
+      try {
+        const savedBg = await saveSafeUploadFileAsync(heroBgName, heroBgBase64);
+        nextHeroBgUrl = `/api/public/background/${savedBg.storedFileName}`;
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menyimpan gambar latar belakang.' });
+        return;
+      }
+    }
+
+    const safePortalTitle = sanitizePlainText(portalTitle, 80);
+    const safeHeadline = sanitizePlainText(heroHeadline, 140);
+    const safeDesc = sanitizePlainText(heroDescription, 320);
+    const safeSchoolName = sanitizePlainText(schoolName, 120);
+    const safeTerm = sanitizePlainText(academicTerm, 80);
+
     db.settings = {
       ...db.settings,
-      portalTitle: portalTitle?.trim() || db.settings.portalTitle,
-      heroHeadline: heroHeadline?.trim() || db.settings.heroHeadline,
-      schoolName: schoolName?.trim() || db.settings.schoolName,
-      academicTerm: academicTerm?.trim() || db.settings.academicTerm,
+      portalTitle: safePortalTitle || db.settings.portalTitle,
+      heroHeadline: safeHeadline || db.settings.heroHeadline,
+      heroDescription: safeDesc || db.settings.heroDescription,
+      heroBackgroundUrl: nextHeroBgUrl,
+      pageBackgroundColor: pageBackgroundColor?.trim() || db.settings.pageBackgroundColor || '#F4F6F9',
+      schoolName: safeSchoolName || db.settings.schoolName,
+      academicTerm: safeTerm || db.settings.academicTerm,
       primaryColor: primaryColor?.trim() || db.settings.primaryColor,
       sidebarColor: sidebarColor?.trim() || db.settings.sidebarColor,
       logoUrl: nextLogoUrl,
@@ -683,7 +886,12 @@ export function createApiApp(): express.Express {
       return;
     }
 
+    const timeCheck = checkAttendanceScheduleTime(schedule.timeSlot, new Date(), getSchoolTimeZone());
     const methodLabel = qrCheck.method === 'qr' ? 'Scan QR Guru' : 'Sandi / Kode Acak Guru';
+    const lateNote = timeCheck.isLate
+      ? ` · Terlambat ${timeCheck.lateMinutes} menit (pukul ${timeCheck.serverTimeFormatted})`
+      : ` · Tepat waktu (${timeCheck.serverTimeFormatted})`;
+
     const record = {
       id: makeId('att'),
       nis: student.nis,
@@ -696,7 +904,8 @@ export function createApiApp(): express.Express {
       latitude: lat,
       longitude: lon,
       verificationMethod: qrCheck.method,
-      note: `${methodLabel} · radius ${radiusCheck.distanceMeters} m`,
+      lateMinutes: timeCheck.isLate ? timeCheck.lateMinutes : 0,
+      note: `${methodLabel} · radius ${radiusCheck.distanceMeters} m${lateNote}`,
     };
     db.attendances.push(record);
     await saveDbAsync(db);
@@ -706,6 +915,9 @@ export function createApiApp(): express.Express {
       method: qrCheck.method,
       distanceMeters: radiusCheck.distanceMeters,
       withinRadius: radiusCheck.withinRadius,
+      isLate: timeCheck.isLate,
+      lateMinutes: timeCheck.lateMinutes,
+      serverTime: timeCheck.serverTimeFormatted,
     });
   }));
 
@@ -729,18 +941,35 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const chosenCategory = category ?? 'Izin Keluar';
+    const chosenCategory = category === 'Sakit' || category === 'Keperluan' ? category : 'Izin Keluar';
     const days = Number(durationDays ?? 1);
+    const cleanReason = sanitizePlainText(reason, 600);
+    const targetDate = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : getSchoolTodayYmd();
     const hasAttachment = Boolean(attachmentName && attachmentBase64);
 
     const validation = validateLeaveSubmission({
       category: chosenCategory,
       durationDays: days,
-      reason: reason ?? '',
+      reason: cleanReason,
       hasAttachment,
     });
     if (!validation.valid) {
       res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const duplicateRecent = db.leaves.find(
+      (l) =>
+        l.nis === student.nis &&
+        l.category === chosenCategory &&
+        l.date === targetDate &&
+        l.reason.toLowerCase() === cleanReason.toLowerCase() &&
+        Date.now() - Date.parse(l.createdAt) < 60_000,
+    );
+    if (duplicateRecent) {
+      res.status(409).json({
+        error: 'Pengajuan izin yang sama baru saja dikirim. Mohon tunggu sebentar agar tidak terkirim ganda.',
+      });
       return;
     }
 
@@ -758,17 +987,23 @@ export function createApiApp(): express.Express {
     }
 
     const nowIso = new Date().toISOString();
+    const safeExitTime = sanitizePlainText(exitTime, 10);
     const leave = {
       id: makeId('iz'),
       nis: student.nis,
       category: chosenCategory,
-      date: date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : getSchoolTodayYmd(),
+      date: targetDate,
       durationDays: days,
-      reason: reason!.trim(),
+      reason: cleanReason,
       attachmentName: safeDisplayName,
       attachmentPath: storedFileName,
       status: 'Menunggu' as const,
-      exitTime: chosenCategory === 'Izin Keluar' ? (exitTime || new Date().toTimeString().slice(0, 5)) : undefined,
+      exitTime:
+        chosenCategory === 'Izin Keluar'
+          ? /^\d{2}:\d{2}$/.test(safeExitTime)
+            ? safeExitTime
+            : new Date().toTimeString().slice(0, 5)
+          : undefined,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -785,6 +1020,18 @@ export function createApiApp(): express.Express {
         recipientUserId: targetTeacher.userId,
         title: `Pengajuan ${chosenCategory} Baru`,
         message: `${stuUser.name} (${cls?.name ?? '-'}) mengajukan ${chosenCategory}: ${leave.reason}`,
+        type: 'izin',
+        read: false,
+        createdAt: nowIso,
+      });
+    }
+
+    for (const parent of findParentsForStudent(db, student)) {
+      db.notifications.push({
+        id: makeId('notif'),
+        recipientUserId: parent.userId,
+        title: `Pengajuan ${chosenCategory} Anak (${stuUser.name})`,
+        message: `${stuUser.name} mengajukan ${chosenCategory} untuk tanggal ${leave.date}: ${leave.reason}. Status saat ini: Menunggu persetujuan guru.`,
         type: 'izin',
         read: false,
         createdAt: nowIso,
@@ -831,7 +1078,7 @@ export function createApiApp(): express.Express {
       const graded = gradePretest(task.questions ?? [], answers);
       const safeViolations = Math.max(0, Math.round(Number(violationCount ?? 0)));
       const safeViolationLog = Array.isArray(violationLog)
-        ? violationLog.slice(0, 30).map((item) => String(item).slice(0, 140))
+        ? violationLog.slice(0, 30).map((item) => sanitizePlainText(item, 140)).filter(Boolean)
         : [];
       const safeElapsed = Number.isFinite(Number(elapsedSeconds))
         ? Math.max(0, Math.round(Number(elapsedSeconds)))
@@ -879,7 +1126,8 @@ export function createApiApp(): express.Express {
       fileBase64?: string;
       note?: string;
     };
-    if ((!fileName || !fileBase64) && (!note || !note.trim())) {
+    const cleanNote = sanitizePlainText(note, 800);
+    if ((!fileName || !fileBase64) && !cleanNote) {
       res.status(400).json({ error: 'Unggah berkas tugas atau isi catatan jawaban terlebih dahulu.' });
       return;
     }
@@ -906,7 +1154,7 @@ export function createApiApp(): express.Express {
       className: cls?.name ?? '-',
       fileName: safeDisplayName,
       filePath: storedFileName,
-      note: note?.trim(),
+      note: cleanNote || undefined,
       status: late ? 'Terlambat' : 'Terkumpul',
       submittedAt: nowIso,
     };
@@ -985,16 +1233,33 @@ export function createApiApp(): express.Express {
 
     const chosenCategory: 'Sakit' | 'Keperluan' = category === 'Sakit' ? 'Sakit' : 'Keperluan';
     const days = Number(durationDays ?? 1);
+    const cleanReason = sanitizePlainText(reason, 600);
+    const targetDate = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : getSchoolTodayYmd();
     const hasAttachment = Boolean(attachmentName && attachmentBase64);
 
     const validation = validateLeaveSubmission({
       category: chosenCategory,
       durationDays: days,
-      reason: reason ?? '',
+      reason: cleanReason,
       hasAttachment,
     });
     if (!validation.valid) {
       res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const duplicateRecent = db.leaves.find(
+      (l) =>
+        l.nis === nis &&
+        l.category === chosenCategory &&
+        l.date === targetDate &&
+        l.reason.toLowerCase() === cleanReason.toLowerCase() &&
+        Date.now() - Date.parse(l.createdAt) < 60_000,
+    );
+    if (duplicateRecent) {
+      res.status(409).json({
+        error: 'Pengajuan izin yang sama baru saja dikirim. Mohon tunggu sebentar agar tidak terkirim ganda.',
+      });
       return;
     }
 
@@ -1020,9 +1285,9 @@ export function createApiApp(): express.Express {
       id: makeId('iz'),
       nis,
       category: chosenCategory,
-      date: date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : getSchoolTodayYmd(),
+      date: targetDate,
       durationDays: days,
-      reason: reason!.trim(),
+      reason: cleanReason,
       attachmentName: safeDisplayName,
       attachmentPath: storedFileName,
       status: 'Menunggu' as const,
@@ -1074,11 +1339,30 @@ export function createApiApp(): express.Express {
     const students = db.students.map((s) => {
       const u = db.users.find((usr) => usr.id === s.userId);
       const cls = db.classes.find((c) => c.id === s.classId);
+      const parent = s.parentId ? db.parents.find((p) => p.id === s.parentId) : undefined;
+      const parentUser = parent ? db.users.find((usr) => usr.id === parent.userId) : undefined;
       return {
         nis: s.nis,
         name: u?.name ?? s.nis,
         classId: s.classId,
         className: cls?.name ?? '-',
+        parentName: parentUser?.name ?? '-',
+      };
+    });
+
+    const teachers = db.teachers.map((t) => {
+      const u = db.users.find((usr) => usr.id === t.userId);
+      const subjects = Array.from(
+        new Set(db.schedules.filter((sc) => sc.teacherId === t.id).map((sc) => sc.subject)),
+      );
+      return {
+        id: t.id,
+        nip: t.nip,
+        name: u?.name ?? t.nip,
+        subRole: u?.subRole ?? 'Guru Mapel',
+        isHomeroom: t.isHomeroom,
+        isPicketOrBk: t.isPicketOrBk,
+        subjects,
       };
     });
 
@@ -1131,13 +1415,19 @@ export function createApiApp(): express.Express {
       b.createdAt.localeCompare(a.createdAt),
     );
 
+    const teacherUserAccount = db.users.find((u) => u.id === teacher.userId);
     res.json({
-      teacher,
+      teacher: {
+        ...teacher,
+        name: teacherUserAccount?.name ?? teacher.nip,
+        subRole: teacherUserAccount?.subRole ?? 'Guru Mapel',
+      },
       settings: db.settings,
       schedules,
       homeroomClasses,
       classes,
       students,
+      teachers,
       attendances: db.attendances,
       leaves,
       recaps,
@@ -1157,7 +1447,9 @@ export function createApiApp(): express.Express {
       classId?: string;
     };
 
-    if (!title?.trim() || !content?.trim()) {
+    const cleanTitle = sanitizePlainText(title, 160);
+    const cleanContent = sanitizePlainText(content, 2000);
+    if (!cleanTitle || !cleanContent) {
       res.status(400).json({ error: 'Judul dan isi informasi pengumuman wajib diisi.' });
       return;
     }
@@ -1175,8 +1467,8 @@ export function createApiApp(): express.Express {
 
     const item: AnnouncementItem = {
       id: makeId('ann'),
-      title: title.trim(),
-      content: content.trim(),
+      title: cleanTitle,
+      content: cleanContent,
       category: validCategory,
       classId: targetClassId,
       authorUserId: req.authUser!.userId,
@@ -1340,7 +1632,7 @@ export function createApiApp(): express.Express {
         status: entry.status,
         recordedBy: teacherUser.id,
         recordedAt: nowIso,
-        note: entry.note,
+        note: sanitizePlainText(entry.note, 240) || undefined,
       };
 
       if (existingIdx >= 0) db.attendances[existingIdx] = rec;
@@ -1348,19 +1640,16 @@ export function createApiApp(): express.Express {
 
       if (entry.status === 'Alpa' && previousStatus !== 'Alpa') {
         const stuUser = db.users.find((u) => u.id === student.userId);
-        if (student.parentId) {
-          const parent = db.parents.find((p) => p.id === student.parentId);
-          if (parent) {
-            db.notifications.push({
-              id: makeId('notif'),
-              recipientUserId: parent.userId,
-              title: 'Pemberitahuan Ketidakhadiran (Alpa)',
-              message: `${stuUser?.name ?? student.nis} tercatat Alpa pada mata pelajaran ${schedule.subject} tanggal ${targetDate}.`,
-              type: 'alpa',
-              read: false,
-              createdAt: nowIso,
-            });
-          }
+        for (const parent of findParentsForStudent(db, student)) {
+          db.notifications.push({
+            id: makeId('notif'),
+            recipientUserId: parent.userId,
+            title: 'Pemberitahuan Ketidakhadiran (Alpa)',
+            message: `${stuUser?.name ?? student.nis} tercatat Alpa pada mata pelajaran ${schedule.subject} tanggal ${targetDate}.`,
+            type: 'alpa',
+            read: false,
+            createdAt: nowIso,
+          });
         }
         if (countMonthlyAlpa(db.attendances, student.nis, monthPrefix) >= 3) {
           const bkTeachers = db.teachers.filter((t) => t.isPicketOrBk);
@@ -1419,19 +1708,21 @@ export function createApiApp(): express.Express {
       res.status(400).json({ error: 'Status keputusan harus Disetujui atau Ditolak.' });
       return;
     }
-    if (status === 'Ditolak' && (!decisionReason || !decisionReason.trim())) {
+    const cleanDecisionReason = sanitizePlainText(decisionReason, 400);
+    if (status === 'Ditolak' && !cleanDecisionReason) {
       res.status(400).json({ error: 'Wajib menyertakan alasan penolakan izin.' });
       return;
     }
 
     leave.status = status;
-    leave.decisionReason = decisionReason?.trim();
+    leave.decisionReason = cleanDecisionReason || undefined;
     leave.approverId = teacher.id;
     leave.approverName = teacherUser.name;
     leave.updatedAt = nowIso;
 
     const student = db.students.find((s) => s.nis === leave.nis);
     if (student) {
+      const stuUser = db.users.find((u) => u.id === student.userId);
       db.notifications.push({
         id: makeId('notif'),
         recipientUserId: student.userId,
@@ -1441,19 +1732,16 @@ export function createApiApp(): express.Express {
         read: false,
         createdAt: nowIso,
       });
-      if (student.parentId) {
-        const parent = db.parents.find((p) => p.id === student.parentId);
-        if (parent) {
-          db.notifications.push({
-            id: makeId('notif'),
-            recipientUserId: parent.userId,
-            title: `Keputusan ${leave.category}: ${status}`,
-            message: `Pengajuan ${leave.category} tanggal ${leave.date} telah ${status.toLowerCase()} oleh ${teacherUser.name}.`,
-            type: 'izin',
-            read: false,
-            createdAt: nowIso,
-          });
-        }
+      for (const parent of findParentsForStudent(db, student)) {
+        db.notifications.push({
+          id: makeId('notif'),
+          recipientUserId: parent.userId,
+          title: `Keputusan ${leave.category} (${stuUser?.name ?? student.nis}): ${status}`,
+          message: `Pengajuan ${leave.category} tanggal ${leave.date} untuk ${stuUser?.name ?? student.nis} telah ${status.toLowerCase()} oleh ${teacherUser.name}.${leave.decisionReason ? ` Catatan: ${leave.decisionReason}` : ''}`,
+          type: 'izin',
+          read: false,
+          createdAt: nowIso,
+        });
       }
     }
 
@@ -1481,7 +1769,8 @@ export function createApiApp(): express.Express {
       res.status(404).json({ error: 'Siswa tidak ditemukan.' });
       return;
     }
-    if (!note || note.trim().length < 5) {
+    const cleanNote = sanitizePlainText(note, 800);
+    if (cleanNote.length < 5) {
       res.status(400).json({ error: 'Catatan hasil pembinaan minimal 5 karakter.' });
       return;
     }
@@ -1496,8 +1785,8 @@ export function createApiApp(): express.Express {
       teacherName: teacherUser.name,
       date: todayYmd,
       alpaCountAtTime: alpaCount,
-      note: note.trim(),
-      followUpAction: followUpAction?.trim() || 'Pemanggilan siswa & konfirmasi wali murid',
+      note: cleanNote,
+      followUpAction: sanitizePlainText(followUpAction, 300) || 'Pemanggilan siswa & konfirmasi wali murid',
       createdAt: new Date().toISOString(),
     };
     db.counselings.push(record);
@@ -1520,7 +1809,7 @@ export function createApiApp(): express.Express {
       return;
     }
     sub.score = Math.round(numericScore);
-    sub.teacherFeedback = teacherFeedback?.trim();
+    sub.teacherFeedback = sanitizePlainText(teacherFeedback, 500) || undefined;
     sub.status = 'Dinilai';
     await saveDbAsync(db);
     res.json({ submission: sub });
@@ -1579,6 +1868,7 @@ export function createApiApp(): express.Express {
       .sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
 
     res.json({
+      persistenceMode: getPersistenceMode(),
       settings: db.settings,
       users,
       classes: db.classes,
@@ -1591,6 +1881,9 @@ export function createApiApp(): express.Express {
       recaps,
       announcements: [...(db.announcements ?? [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
       tasks,
+      passwordResetRequests: [...(db.passwordResetRequests ?? [])].sort((a, b) =>
+        b.requestedAt.localeCompare(a.requestedAt),
+      ),
     });
   });
 
@@ -1605,7 +1898,9 @@ export function createApiApp(): express.Express {
       isPicketOrBk?: boolean;
     };
 
-    if (!nip?.trim() || !name?.trim()) {
+    const cleanNip = sanitizePlainText(nip, 40);
+    const cleanName = sanitizePlainText(name, 120);
+    if (!cleanNip || !cleanName) {
       res.status(400).json({ error: 'NIP / ID Guru dan nama lengkap wajib diisi.' });
       return;
     }
@@ -1614,7 +1909,6 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const cleanNip = nip.trim();
     const db = getDb();
 
     if (
@@ -1631,7 +1925,7 @@ export function createApiApp(): express.Express {
     const homeroomFlag = Boolean(isHomeroom);
     const picketFlag = Boolean(isPicketOrBk);
     const computedSubRole =
-      subRole?.trim() ||
+      sanitizePlainText(subRole, 120) ||
       [
         'Guru Mapel',
         homeroomFlag ? 'Wali Kelas' : null,
@@ -1644,7 +1938,7 @@ export function createApiApp(): express.Express {
       id: userId,
       username: cleanNip,
       nisnOrNip: cleanNip,
-      name: name.trim(),
+      name: cleanName,
       role: 'guru',
       subRole: computedSubRole,
       passwordHash: hashPassword(password.trim()),
@@ -1662,7 +1956,7 @@ export function createApiApp(): express.Express {
     db.teachers.push(teacher);
     await saveDbAsync(db);
 
-    res.json({ ok: true, teacher: { ...teacher, name: name.trim(), subRole: computedSubRole } });
+    res.json({ ok: true, teacher: { ...teacher, name: cleanName, subRole: computedSubRole } });
   }));
 
   // Admin: update Teacher
@@ -1685,8 +1979,8 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const nextName = name?.trim() || user.name;
-    const nextNip = nip?.trim() || teacher.nip;
+    const nextName = sanitizePlainText(name, 120) || user.name;
+    const nextNip = sanitizePlainText(nip, 40) || teacher.nip;
     if (
       nextNip.toLowerCase() !== teacher.nip.toLowerCase() &&
       (db.teachers.some((t) => t.id !== teacher.id && t.nip.toLowerCase() === nextNip.toLowerCase()) ||
@@ -1918,7 +2212,8 @@ export function createApiApp(): express.Express {
   // Admin: create Class
   app.post('/api/admin/classes', requireAuth('admin'), asyncHandler(async (req, res) => {
     const { name, homeroomTeacherId } = req.body as { name?: string; homeroomTeacherId?: string };
-    if (!name || !name.trim()) {
+    const cleanName = sanitizePlainText(name, 80);
+    if (!cleanName) {
       res.status(400).json({ error: 'Nama kelas wajib diisi.' });
       return;
     }
@@ -1929,7 +2224,7 @@ export function createApiApp(): express.Express {
     }
     const cls = {
       id: makeId('k'),
-      name: name.trim(),
+      name: cleanName,
       homeroomTeacherId: homeroomTeacherId || '',
     };
     db.classes.push(cls);
@@ -1946,7 +2241,8 @@ export function createApiApp(): express.Express {
       res.status(404).json({ error: 'Kelas tidak ditemukan.' });
       return;
     }
-    if (!name || !name.trim()) {
+    const cleanName = sanitizePlainText(name, 80);
+    if (!cleanName) {
       res.status(400).json({ error: 'Nama kelas wajib diisi.' });
       return;
     }
@@ -1954,7 +2250,7 @@ export function createApiApp(): express.Express {
       res.status(400).json({ error: 'Wali kelas yang dipilih tidak ditemukan.' });
       return;
     }
-    cls.name = name.trim();
+    cls.name = cleanName;
     cls.homeroomTeacherId = homeroomTeacherId || '';
     await saveDbAsync(db);
     res.json({ classroom: cls });
@@ -1989,7 +2285,10 @@ export function createApiApp(): express.Express {
       timeSlot?: string;
       room?: string;
     };
-    if (!classId || !teacherId || !subject?.trim() || !dayOfWeek || !timeSlot?.trim()) {
+    const cleanSubject = sanitizePlainText(subject, 100);
+    const cleanTimeSlot = sanitizePlainText(timeSlot, 40);
+    const cleanDay = sanitizePlainText(dayOfWeek, 20);
+    if (!classId || !teacherId || !cleanSubject || !cleanDay || !cleanTimeSlot) {
       res.status(400).json({ error: 'Semua data jadwal pelajaran wajib diisi.' });
       return;
     }
@@ -2006,10 +2305,10 @@ export function createApiApp(): express.Express {
       id: makeId('j'),
       classId,
       teacherId,
-      subject: subject.trim(),
-      dayOfWeek,
-      timeSlot: timeSlot.trim(),
-      room: room?.trim() || 'Ruang Kelas',
+      subject: cleanSubject,
+      dayOfWeek: cleanDay,
+      timeSlot: cleanTimeSlot,
+      room: sanitizePlainText(room, 60) || 'Ruang Kelas',
     };
     db.schedules.push(schedule);
     await saveDbAsync(db);
@@ -2068,9 +2367,32 @@ export function createApiApp(): express.Express {
       record.longitude = lon;
     }
 
+    const previousStatus = record.status;
     record.status = status;
     record.editedByAdmin = true;
-    record.note = note?.trim() || `Diperbarui Admin (${new Date().toLocaleTimeString('id-ID')})`;
+    record.note =
+      sanitizePlainText(note, 240) || `Diperbarui Admin (${new Date().toLocaleTimeString('id-ID')})`;
+
+    if (status === 'Alpa' && previousStatus !== 'Alpa') {
+      const student = db.students.find((s) => s.nis === record.nis);
+      const stuUser = student ? db.users.find((u) => u.id === student.userId) : undefined;
+      const sch = db.schedules.find((sc) => sc.id === record.scheduleId);
+      if (student) {
+        const nowIso = new Date().toISOString();
+        for (const parent of findParentsForStudent(db, student)) {
+          db.notifications.push({
+            id: makeId('notif'),
+            recipientUserId: parent.userId,
+            title: 'Pemberitahuan Ketidakhadiran (Alpa)',
+            message: `${stuUser?.name ?? student.nis} tercatat Alpa pada mata pelajaran ${sch?.subject ?? '-'} tanggal ${record.date}.`,
+            type: 'alpa',
+            read: false,
+            createdAt: nowIso,
+          });
+        }
+      }
+    }
+
     await saveDbAsync(db);
     res.json({ record });
   }));
@@ -2129,12 +2451,30 @@ export function createApiApp(): express.Express {
       (a) => a.nis === nis && a.scheduleId === scheduleId && a.date === targetDate,
     );
     const nowIso = new Date().toISOString();
+    const cleanNote = sanitizePlainText(note, 240);
+    const student = db.students.find((s) => s.nis === nis);
+    const stuUser = student ? db.users.find((u) => u.id === student.userId) : undefined;
+    const sch = db.schedules.find((sc) => sc.id === scheduleId);
 
     if (existing) {
+      const previousStatus = existing.status;
       existing.status = status;
       existing.editedByAdmin = true;
       existing.distanceMeters = distanceMeters ?? existing.distanceMeters;
-      existing.note = note?.trim() || 'Penyesuaian presensi oleh Admin';
+      existing.note = cleanNote || 'Penyesuaian presensi oleh Admin';
+      if (status === 'Alpa' && previousStatus !== 'Alpa' && student) {
+        for (const parent of findParentsForStudent(db, student)) {
+          db.notifications.push({
+            id: makeId('notif'),
+            recipientUserId: parent.userId,
+            title: 'Pemberitahuan Ketidakhadiran (Alpa)',
+            message: `${stuUser?.name ?? student.nis} tercatat Alpa pada mata pelajaran ${sch?.subject ?? '-'} tanggal ${targetDate}.`,
+            type: 'alpa',
+            read: false,
+            createdAt: nowIso,
+          });
+        }
+      }
       await saveDbAsync(db);
       res.json({ record: existing });
       return;
@@ -2150,9 +2490,24 @@ export function createApiApp(): express.Express {
       recordedAt: nowIso,
       distanceMeters,
       editedByAdmin: true,
-      note: note?.trim() || 'Dicatat Admin',
+      note: cleanNote || 'Dicatat Admin',
     };
     db.attendances.push(record);
+
+    if (status === 'Alpa' && student) {
+      for (const parent of findParentsForStudent(db, student)) {
+        db.notifications.push({
+          id: makeId('notif'),
+          recipientUserId: parent.userId,
+          title: 'Pemberitahuan Ketidakhadiran (Alpa)',
+          message: `${stuUser?.name ?? student.nis} tercatat Alpa pada mata pelajaran ${sch?.subject ?? '-'} tanggal ${targetDate}.`,
+          type: 'alpa',
+          read: false,
+          createdAt: nowIso,
+        });
+      }
+    }
+
     await saveDbAsync(db);
     res.json({ record });
   }));
@@ -2207,19 +2562,30 @@ export function createApiApp(): express.Express {
       res.status(400).json({ error: 'Jenis aktivitas harus Tugas atau Pre-test.' });
       return;
     }
-    if (!title?.trim() || !subject?.trim() || !classId || !deadline) {
+    const cleanTitle = sanitizePlainText(title, 160);
+    const cleanSubject = sanitizePlainText(subject, 100);
+    if (!cleanTitle || !cleanSubject || !classId || !deadline) {
       res.status(400).json({ error: 'Judul, mata pelajaran, kelas target, dan tenggat waktu wajib diisi.' });
       return;
     }
 
     let validDuration: number | undefined;
+    let sanitizedQuestions: PretestQuestion[] | undefined;
     if (type === 'pretest') {
       if (!Array.isArray(questions) || questions.length === 0) {
         res.status(400).json({ error: 'Pre-test wajib memiliki minimal 1 soal pilihan ganda.' });
         return;
       }
-      for (const q of questions) {
-        if (!q.prompt?.trim() || !Array.isArray(q.options) || q.options.length < 2) {
+      sanitizedQuestions = questions.map((q, idx) => ({
+        id: sanitizePlainText(q.id, 30) || `q${idx + 1}`,
+        prompt: sanitizePlainText(q.prompt, 500),
+        options: Array.isArray(q.options)
+          ? q.options.map((opt) => sanitizePlainText(opt, 240)).filter(Boolean)
+          : [],
+        correctIndex: Math.max(0, Math.round(Number(q.correctIndex ?? 0))),
+      }));
+      for (const q of sanitizedQuestions) {
+        if (!q.prompt || q.options.length < 2) {
           res.status(400).json({ error: 'Setiap soal Pre-test harus memiliki pertanyaan dan minimal 2 pilihan jawaban.' });
           return;
         }
@@ -2239,17 +2605,17 @@ export function createApiApp(): express.Express {
     const task: LearningTask = {
       id: makeId(type === 'pretest' ? 'pt' : 'tg'),
       type,
-      title: title.trim(),
-      subject: subject.trim(),
+      title: cleanTitle,
+      subject: cleanSubject,
       classId,
-      description: description?.trim() || '-',
+      description: sanitizePlainText(description, 1500) || '-',
       deadline,
       durationMinutes: validDuration,
-      sourceMaterialName: sourceMaterialName?.trim() || undefined,
+      sourceMaterialName: sanitizePlainText(sourceMaterialName, 120) || undefined,
       createdByUserId: req.authUser!.userId,
       createdByName: creator?.name ?? 'Admin',
       createdByRole: req.authUser!.role as UserRole,
-      questions: type === 'pretest' ? questions : undefined,
+      questions: type === 'pretest' ? sanitizedQuestions : undefined,
       createdAt: nowIso,
     };
 
@@ -2291,7 +2657,7 @@ export function createApiApp(): express.Express {
     res.json({ ok: true });
   }));
 
-  // Admin: reset non-admin user password
+  // Admin: reset non-admin user password & resolve pending forgot-password requests
   app.post('/api/admin/users/:id/reset-password', requireAuth('admin'), asyncHandler(async (req, res) => {
     const { newPassword } = req.body as { newPassword?: string };
     if (!newPassword || newPassword.trim().length < 6) {
@@ -2305,6 +2671,19 @@ export function createApiApp(): express.Express {
       return;
     }
     user.passwordHash = hashPassword(newPassword.trim());
+
+    const nowIso = new Date().toISOString();
+    for (const resetReq of db.passwordResetRequests ?? []) {
+      if (
+        resetReq.status === 'Menunggu' &&
+        (resetReq.identifier.toLowerCase() === user.username.toLowerCase() ||
+          resetReq.identifier.toLowerCase() === user.nisnOrNip.toLowerCase())
+      ) {
+        resetReq.status = 'Selesai';
+        resetReq.resolvedAt = nowIso;
+      }
+    }
+
     await saveDbAsync(db);
     res.json({ ok: true });
   }));

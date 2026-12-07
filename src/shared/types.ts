@@ -15,6 +15,9 @@ export interface PortalBranding {
   academicTerm: string;
   portalTitle: string;
   heroHeadline: string;
+  heroDescription?: string;
+  heroBackgroundUrl?: string;
+  pageBackgroundColor?: string;
   primaryColor: string;
   sidebarColor: string;
   logoUrl: string;
@@ -116,6 +119,7 @@ export interface AttendanceRecord {
   note?: string;
   verificationMethod?: 'qr' | 'sandi' | 'guru' | 'admin';
   editedByAdmin?: boolean;
+  lateMinutes?: number;
 }
 
 export interface QrAttendanceSession {
@@ -213,6 +217,16 @@ export interface TaskSubmission {
   submittedAt: string;
 }
 
+export interface PasswordResetRequest {
+  id: string;
+  identifier: string;
+  roleHint?: string;
+  note?: string;
+  status: 'Menunggu' | 'Selesai';
+  requestedAt: string;
+  resolvedAt?: string;
+}
+
 export interface SchoolDatabase {
   settings: SchoolGeofenceSettings;
   users: UserAccount[];
@@ -228,4 +242,5 @@ export interface SchoolDatabase {
   announcements: AnnouncementItem[];
   tasks: LearningTask[];
   submissions: TaskSubmission[];
+  passwordResetRequests?: PasswordResetRequest[];
 }

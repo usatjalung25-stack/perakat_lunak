@@ -154,7 +154,7 @@ export function StudentQrScanner({ value, onChange, onScanSuccess }: StudentQrSc
             }}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded transition-colors ${
               mode === 'sandi'
-                ? 'bg-[#1D4ED8] text-white'
+                ? 'bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white'
                 : 'text-slate-700 hover:bg-slate-100'
             }`}
           >
@@ -194,7 +194,7 @@ export function StudentQrScanner({ value, onChange, onScanSuccess }: StudentQrSc
             }}
             placeholder="Masukkan 6 karakter kode acak (misal: K7M9Q2)"
             maxLength={64}
-            className="w-full px-3.5 py-2.5 text-sm font-mono tracking-widest uppercase border border-slate-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]"
+            className="w-full px-3.5 py-2.5 text-sm font-mono tracking-widest uppercase border border-slate-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary,#0F2A4A)]"
           />
         </div>
       ) : (
@@ -204,7 +204,7 @@ export function StudentQrScanner({ value, onChange, onScanSuccess }: StudentQrSc
               <button
                 type="button"
                 onClick={startCameraScanner}
-                className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold bg-[#1D4ED8] hover:bg-blue-700 text-white rounded-md"
+                className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white rounded-md"
               >
                 <Camera className="w-4 h-4" aria-hidden="true" />
                 <span>Buka Kamera Scan QR</span>

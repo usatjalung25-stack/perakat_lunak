@@ -439,3 +439,96 @@ export function parseGeminiQuestionsPayload(rawText: string): {
     questions,
   };
 }
+
+/**
+ * Strips control characters, script blocks, inline HTML tags, and dangerous URL protocols
+ * from plain-text inputs stored and returned by the API.
+ */
+export function sanitizePlainText(input: unknown, maxLength = 500): string {
+  if (typeof input !== 'string') return '';
+  let out = input
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]*>/g, '')
+    .replace(/\b(?:javascript|vbscript|data)\s*:/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (maxLength > 0 && out.length > maxLength) {
+    out = out.slice(0, maxLength).trim();
+  }
+  return out;
+}
+
+export interface AttendanceScheduleTimeCheck {
+  isLate: boolean;
+  lateMinutes: number;
+  beforeWindow: boolean;
+  serverTimeFormatted: string;
+  windowLabel: string;
+}
+
+/**
+ * Evaluates server clock against a schedule time slot (e.g. "07:30 - 09:00").
+ * Marks attendance as late if recorded more than graceMinutes (default 15m) past slot start.
+ */
+export function checkAttendanceScheduleTime(
+  timeSlot: string,
+  now: Date = new Date(),
+  timeZone = 'Asia/Jakarta',
+  graceMinutes = 15,
+): AttendanceScheduleTimeCheck {
+  let hours = now.getHours();
+  let minutes = now.getMinutes();
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone,
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(now);
+    const hPart = parts.find((p) => p.type === 'hour')?.value;
+    const mPart = parts.find((p) => p.type === 'minute')?.value;
+    if (hPart && mPart) {
+      const parsedH = Number(hPart);
+      const parsedM = Number(mPart);
+      if (Number.isFinite(parsedH) && Number.isFinite(parsedM)) {
+        hours = parsedH === 24 ? 0 : parsedH;
+        minutes = parsedM;
+      }
+    }
+  } catch {
+    // Keep Date local hours/minutes fallback
+  }
+
+  const serverTimeFormatted = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+  const currentTotalMin = hours * 60 + minutes;
+  const match = String(timeSlot || '').match(/(\d{1,2})[:.](\d{2})\s*[-–]\s*(\d{1,2})[:.](\d{2})/);
+
+  if (!match) {
+    return {
+      isLate: false,
+      lateMinutes: 0,
+      beforeWindow: false,
+      serverTimeFormatted,
+      windowLabel: timeSlot || '-',
+    };
+  }
+
+  const startMin = Number(match[1]) * 60 + Number(match[2]);
+  const windowLabel = `${String(Number(match[1])).padStart(2, '0')}:${match[2]} - ${String(Number(match[3])).padStart(2, '0')}:${match[4]}`;
+  const graceDeadline = startMin + graceMinutes;
+
+  const beforeWindow = currentTotalMin < startMin - 30;
+  const isLate = currentTotalMin > graceDeadline;
+  const lateMinutes = isLate ? Math.max(1, currentTotalMin - startMin) : 0;
+
+  return {
+    isLate,
+    lateMinutes,
+    beforeWindow,
+    serverTimeFormatted,
+    windowLabel,
+  };
+}
+

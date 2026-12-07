@@ -12,14 +12,20 @@ import {
   MapPin,
   Megaphone,
   Radio,
+  RefreshCw,
   Send,
   ShieldAlert,
   Volume2,
 } from 'lucide-react';
 import {
   apiRequest,
+  clearPretestDraft,
   downloadAuthenticatedUpload,
   readFileAsBase64,
+  readPretestDraft,
+  readStoredTab,
+  writePretestDraft,
+  writeStoredTab,
 } from '../api/client.ts';
 import {
   checkSchoolRadius,
@@ -44,8 +50,25 @@ import {
   stopLoudAlarmSiren,
   unlockAlarmAudio,
 } from '../utils/alarmSound.ts';
-import { PortalShell, StatusTag, type NavItem } from './AcademicLogo.tsx';
+import { PasswordInput, PortalShell, StatusTag, type NavItem } from './AcademicLogo.tsx';
 import { StudentQrScanner } from './StudentQrScanner.tsx';
+
+const ALLOWED_LEAVE_EXTENSIONS = ['.pdf', '.png', '.jpg', '.jpeg', '.webp'];
+const ALLOWED_TASK_EXTENSIONS = [
+  '.pdf',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+  '.txt',
+  '.zip',
+];
 
 interface StudentSchedule extends ScheduleItem {
   teacherName: string;
@@ -80,16 +103,28 @@ interface StudentWorkspaceProps {
   onLogout: () => void;
 }
 
+const STUDENT_TABS = ['presensi', 'informasi', 'izin', 'tugas', 'sandi'] as const;
+
 export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
-  const [activeTab, setActiveTab] = useState('presensi');
+  const [activeTab, setActiveTabState] = useState(() => readStoredTab(user.id, STUDENT_TABS, 'presensi'));
+  const setActiveTab = (tab: string) => {
+    setActiveTabState(tab);
+    writeStoredTab(user.id, tab);
+  };
   const [data, setData] = useState<StudentDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Geolocation + Teacher QR/Sandi state for attendance check-in
   const [selectedScheduleId, setSelectedScheduleId] = useState('');
   const [latInput, setLatInput] = useState('');
   const [lonInput, setLonInput] = useState('');
+  const [gpsStatus, setGpsStatus] = useState<{
+    accuracy?: number;
+    errorHint?: string;
+    updatedAt?: string;
+  } | null>(null);
   const [qrOrCode, setQrOrCode] = useState('');
   const [checkingIn, setCheckingIn] = useState(false);
   const [watchingGps, setWatchingGps] = useState(false);
@@ -102,6 +137,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
   const [leaveReason, setLeaveReason] = useState('');
   const [leaveExitTime, setLeaveExitTime] = useState('10:00');
   const [leaveFile, setLeaveFile] = useState<{ name: string; base64: string } | null>(null);
+  const [leaveFileProgress, setLeaveFileProgress] = useState<number | null>(null);
   const [submittingLeave, setSubmittingLeave] = useState(false);
 
   // Task / Pretest + Timer + App-Exit Alarm state
@@ -117,6 +153,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
     lastReason: string;
   } | null>(null);
   const [taskFile, setTaskFile] = useState<{ name: string; base64: string } | null>(null);
+  const [taskFileProgress, setTaskFileProgress] = useState<number | null>(null);
   const [taskNote, setTaskNote] = useState('');
   const [submittingTask, setSubmittingTask] = useState(false);
 
@@ -137,6 +174,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
   const [savingPassword, setSavingPassword] = useState(false);
 
   const loadData = useCallback(async () => {
+    setLoadError(null);
     try {
       const res = await apiRequest<StudentDashboardData>('/api/student/dashboard');
       setData(res);
@@ -145,19 +183,57 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
       }
       setLatInput((prev) => prev || String(res.settings.latitude));
       setLonInput((prev) => prev || String(res.settings.longitude));
+
+      // Hydrate auto-saved pretest drafts for active pretests
+      const restoredAnswers: Record<string, number[]> = {};
+      const restoredStarted: Record<string, number> = {};
+      const restoredViolations: Record<string, string[]> = {};
+      for (const task of res.tasks) {
+        if (task.type !== 'pretest' || task.mySubmission) {
+          clearPretestDraft(user.id, task.id);
+          continue;
+        }
+        const draft = readPretestDraft(user.id, task.id);
+        if (draft) {
+          if (draft.answers.length > 0) restoredAnswers[task.id] = draft.answers;
+          if (draft.startedAt) restoredStarted[task.id] = draft.startedAt;
+          if (draft.violations.length > 0) restoredViolations[task.id] = draft.violations;
+        }
+      }
+      if (Object.keys(restoredAnswers).length > 0) {
+        setPretestAnswers((prev) => ({ ...restoredAnswers, ...prev }));
+      }
+      if (Object.keys(restoredStarted).length > 0) {
+        setStartedAtMap((prev) => ({ ...restoredStarted, ...prev }));
+      }
+      if (Object.keys(restoredViolations).length > 0) {
+        setViolationsMap((prev) => ({ ...restoredViolations, ...prev }));
+      }
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Gagal memuat portal mahasiswa/siswa.',
-      });
+      const msg = err instanceof Error ? err.message : 'Gagal memuat portal mahasiswa/siswa.';
+      setLoadError(msg);
+      setFeedback({ type: 'err', text: msg });
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [user.id]);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  function getGpsErrorMessage(err: GeolocationPositionError): string {
+    if (err.code === 1) {
+      return 'Izin lokasi ditolak oleh peramban. Buka ikon gembok di bilah alamat, izinkan akses Lokasi (Location), lalu tekan Coba lagi GPS.';
+    }
+    if (err.code === 2) {
+      return 'GPS perangkat sedang mati atau sinyal lokasi tidak tersedia. Aktifkan Layanan Lokasi (GPS) pada perangkat Anda, lalu coba lagi.';
+    }
+    if (err.code === 3) {
+      return 'Waktu deteksi GPS habis karena sinyal lemah. Pindah ke ruang terbuka atau dekat jendela, lalu tekan Coba lagi GPS.';
+    }
+    return 'Gagal membaca posisi GPS perangkat. Pastikan GPS aktif dan coba lagi.';
+  }
 
   // Realtime GPS watch toggle for student position
   useEffect(() => {
@@ -169,7 +245,9 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
       return;
     }
     if (!navigator.geolocation) {
-      setFeedback({ type: 'err', text: 'Peramban tidak mendukung pelacakan GPS realtime.' });
+      const msg = 'Peramban tidak mendukung pelacakan GPS realtime.';
+      setGpsStatus({ errorHint: msg });
+      setFeedback({ type: 'err', text: msg });
       setWatchingGps(false);
       return;
     }
@@ -177,9 +255,20 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
       (pos) => {
         setLatInput(pos.coords.latitude.toFixed(6));
         setLonInput(pos.coords.longitude.toFixed(6));
+        const acc = Math.round(pos.coords.accuracy);
+        setGpsStatus({
+          accuracy: acc,
+          errorHint:
+            acc > 100
+              ? `Akurasi GPS saat ini ±${acc} m (kurang akurat). Pindah ke area terbuka lalu deteksi ulang GPS.`
+              : undefined,
+          updatedAt: new Date().toLocaleTimeString('id-ID'),
+        });
       },
-      () => {
-        setFeedback({ type: 'err', text: 'Gagal membaca posisi GPS realtime.' });
+      (err) => {
+        const msg = getGpsErrorMessage(err);
+        setGpsStatus({ errorHint: msg });
+        setFeedback({ type: 'err', text: msg });
         setWatchingGps(false);
       },
       { enableHighAccuracy: true, maximumAge: 4000, timeout: 10000 },
@@ -194,27 +283,45 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
 
   function handleDetectGps() {
     if (!navigator.geolocation) {
-      setFeedback({ type: 'err', text: 'Peramban tidak mendukung deteksi GPS otomatis.' });
+      const msg = 'Peramban tidak mendukung deteksi GPS otomatis.';
+      setGpsStatus({ errorHint: msg });
+      setFeedback({ type: 'err', text: msg });
       return;
     }
+    setFeedback(null);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         setLatInput(pos.coords.latitude.toFixed(6));
         setLonInput(pos.coords.longitude.toFixed(6));
-        setFeedback({ type: 'ok', text: 'Koordinat lokasi GPS berhasil diperbarui.' });
-      },
-      () => {
+        const acc = Math.round(pos.coords.accuracy);
+        const lowAccHint =
+          acc > 100
+            ? `Akurasi GPS ±${acc} m masih rendah. Pindah ke area terbuka dan tekan Coba lagi GPS bila jarak belum sesuai.`
+            : undefined;
+        setGpsStatus({
+          accuracy: acc,
+          errorHint: lowAccHint,
+          updatedAt: new Date().toLocaleTimeString('id-ID'),
+        });
         setFeedback({
-          type: 'err',
-          text: 'Izin lokasi ditolak atau GPS tidak tersedia. Pastikan Anda berada di area sekolah.',
+          type: lowAccHint ? 'err' : 'ok',
+          text:
+            lowAccHint ??
+            `Koordinat lokasi GPS berhasil diperbarui (akurasi ±${acc} m).`,
         });
       },
-      { enableHighAccuracy: true, timeout: 6000 },
+      (err) => {
+        const msg = getGpsErrorMessage(err);
+        setGpsStatus({ errorHint: msg });
+        setFeedback({ type: 'err', text: msg });
+      },
+      { enableHighAccuracy: true, timeout: 8000 },
     );
   }
 
   async function handleCheckin(e: React.FormEvent) {
     e.preventDefault();
+    if (checkingIn) return;
     if (blockedOutOfRadius && liveRadiusCheck) {
       setFeedback({
         type: 'err',
@@ -236,22 +343,27 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
     setCheckingIn(true);
     setFeedback(null);
     try {
-      const res = await apiRequest<{ distanceMeters: number; method: 'qr' | 'sandi' }>(
-        '/api/student/attendance/checkin',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            scheduleId: selectedScheduleId,
-            latitude: Number(latInput),
-            longitude: Number(lonInput),
-            qrOrCode: qrOrCode.trim(),
-          }),
-        },
-      );
+      const res = await apiRequest<{
+        distanceMeters: number;
+        method: 'qr' | 'sandi';
+        isLate?: boolean;
+        lateMinutes?: number;
+        serverTime?: string;
+      }>('/api/student/attendance/checkin', {
+        method: 'POST',
+        body: JSON.stringify({
+          scheduleId: selectedScheduleId,
+          latitude: Number(latInput),
+          longitude: Number(lonInput),
+          qrOrCode: qrOrCode.trim(),
+        }),
+      });
       setQrOrCode('');
       setFeedback({
         type: 'ok',
-        text: `Presensi berhasil dicatat via ${res.method === 'qr' ? 'Scan QR Guru' : 'Sandi / Kode Acak Guru'} (jarak ${res.distanceMeters} m).`,
+        text: res.isLate
+          ? `Presensi dicatat via ${res.method === 'qr' ? 'Scan QR Guru' : 'Sandi Guru'} dengan status TERLAMBAT ${res.lateMinutes ?? 0} menit (pukul ${res.serverTime ?? '-'}, jarak ${res.distanceMeters} m).`
+          : `Presensi berhasil dicatat via ${res.method === 'qr' ? 'Scan QR Guru' : 'Sandi / Kode Acak Guru'} (pukul ${res.serverTime ?? '-'}, jarak ${res.distanceMeters} m).`,
       });
       await loadData();
     } catch (err) {
@@ -268,12 +380,22 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
     const file = e.target.files?.[0];
     if (!file) {
       setLeaveFile(null);
+      setLeaveFileProgress(null);
       return;
     }
+    setLeaveFileProgress(5);
+    setFeedback(null);
     try {
-      const loaded = await readFileAsBase64(file);
+      const loaded = await readFileAsBase64(file, 2 * 1024 * 1024, {
+        allowedExtensions: ALLOWED_LEAVE_EXTENSIONS,
+        onProgress: (pct) => setLeaveFileProgress(pct),
+      });
       setLeaveFile(loaded);
+      setLeaveFileProgress(100);
     } catch (err) {
+      setLeaveFile(null);
+      setLeaveFileProgress(null);
+      e.target.value = '';
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'Gagal membaca lampiran.',
@@ -283,6 +405,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
 
   async function handleLeaveSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submittingLeave) return;
     setSubmittingLeave(true);
     setFeedback(null);
     try {
@@ -300,6 +423,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
       });
       setLeaveReason('');
       setLeaveFile(null);
+      setLeaveFileProgress(null);
       setFeedback({ type: 'ok', text: 'Pengajuan izin berhasil dikirim ke petugas sekolah.' });
       await loadData();
     } catch (err) {
@@ -316,12 +440,22 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
     const file = e.target.files?.[0];
     if (!file) {
       setTaskFile(null);
+      setTaskFileProgress(null);
       return;
     }
+    setTaskFileProgress(5);
+    setFeedback(null);
     try {
-      const loaded = await readFileAsBase64(file);
+      const loaded = await readFileAsBase64(file, 2 * 1024 * 1024, {
+        allowedExtensions: ALLOWED_TASK_EXTENSIONS,
+        onProgress: (pct) => setTaskFileProgress(pct),
+      });
       setTaskFile(loaded);
+      setTaskFileProgress(100);
     } catch (err) {
+      setTaskFile(null);
+      setTaskFileProgress(null);
+      e.target.value = '';
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'Gagal membaca berkas tugas.',
@@ -331,6 +465,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
 
   const submitPretestPayload = useCallback(
     async (task: StudentTask, allowUnanswered: boolean) => {
+      if (submittingTask) return;
       const qLen = task.questions?.length ?? 0;
       const rawAnswers = answersRef.current[task.id] ?? [];
       const normalizedAnswers = Array.from({ length: qLen }, (_, idx) => {
@@ -362,6 +497,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
             }),
           },
         );
+        clearPretestDraft(user.id, task.id);
         stopLoudAlarmSiren();
         setAlarmBanner(null);
         setFeedback({
@@ -380,7 +516,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
         setSubmittingTask(false);
       }
     },
-    [loadData],
+    [loadData, submittingTask, user.id],
   );
 
   // Identify active running timed Pre-test
@@ -434,6 +570,11 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
         ...prev,
         [taskId]: nextLog,
       }));
+      writePretestDraft(user.id, taskId, {
+        answers: answersRef.current[taskId] ?? [],
+        startedAt: startedAtRef.current[taskId] ?? now,
+        violations: nextLog,
+      });
       setAlarmBanner({
         taskId,
         taskTitle,
@@ -459,15 +600,23 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
       window.removeEventListener('blur', handleWindowBlur);
       stopLoudAlarmSiren();
     };
-  }, [runningPretestTask]);
+  }, [runningPretestTask, user.id]);
 
   function handleStartPretest(task: StudentTask) {
     unlockAlarmAudio();
-    const now = Date.now();
+    const existingDraft = readPretestDraft(user.id, task.id);
+    const now = existingDraft?.startedAt ?? Date.now();
     setStartedAtMap((prev) => ({ ...prev, [task.id]: now }));
+    const initialAnswers = existingDraft?.answers ?? answersRef.current[task.id] ?? [];
+    const initialViolations = existingDraft?.violations ?? violationsRef.current[task.id] ?? [];
+    writePretestDraft(user.id, task.id, {
+      answers: initialAnswers,
+      startedAt: now,
+      violations: initialViolations,
+    });
     setRemainingSecsMap((prev) => ({
       ...prev,
-      [task.id]: (task.durationMinutes ?? 15) * 60,
+      [task.id]: computePretestRemainingSeconds(now, task.durationMinutes ?? 15, Date.now()),
     }));
     setActiveTaskId(task.id);
     setFeedback(null);
@@ -475,6 +624,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
 
   async function handleSubmitAssignment(task: StudentTask, e: React.FormEvent) {
     e.preventDefault();
+    if (submittingTask) return;
     if (task.type === 'pretest') {
       await submitPretestPayload(task, false);
       return;
@@ -492,6 +642,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
         }),
       });
       setTaskFile(null);
+      setTaskFileProgress(null);
       setTaskNote('');
       setActiveTaskId(null);
       setFeedback({ type: 'ok', text: 'Tugas berhasil diunggah dan dikumpulkan.' });
@@ -508,6 +659,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
 
   async function handlePasswordSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (savingPassword) return;
     setFeedback(null);
     if (newPassword.trim().length < 6) {
       setFeedback({ type: 'err', text: 'Kata sandi baru minimal 6 karakter.' });
@@ -578,6 +730,9 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
     data?.settings.strictGeofence && liveRadiusCheck && !liveRadiusCheck.withinRadius,
   );
 
+  const activeLeavesCount =
+    data?.leaves.filter((l) => l.status === 'Menunggu' || l.status === 'Disetujui').length ?? 0;
+
   return (
     <PortalShell
       user={user}
@@ -594,20 +749,50 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
     >
       {feedback && (
         <div
-          role="status"
-          className={`mb-5 p-3.5 rounded-md border text-sm ${
+          role={feedback.type === 'err' ? 'alert' : 'status'}
+          className={`mb-5 p-3.5 rounded-md border text-sm flex flex-wrap items-center justify-between gap-3 ${
             feedback.type === 'ok'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
               : 'bg-red-50 border-red-200 text-red-900'
           }`}
         >
-          {feedback.text}
+          <span>{feedback.text}</span>
+          {feedback.type === 'err' && (
+            <button
+              type="button"
+              onClick={() => {
+                setLoading(true);
+                void loadData();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-white border border-red-300 text-xs font-semibold text-red-800 hover:bg-red-100 shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Coba lagi</span>
+            </button>
+          )}
         </div>
       )}
 
-      {loading || !data ? (
-        <div className="bg-white border border-slate-200 rounded-lg p-8 text-sm text-slate-500">
+      {loading ? (
+        <div className="bg-white border border-slate-200 rounded-lg p-8 text-sm text-slate-600">
           Memuat data akademik siswa...
+        </div>
+      ) : !data ? (
+        <div className="bg-white border border-slate-200 rounded-lg p-8 space-y-3">
+          <div className="text-sm font-semibold text-red-800">
+            {loadError || 'Gagal memuat data portal siswa.'}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              void loadData();
+            }}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white text-xs font-semibold hover:opacity-90"
+          >
+            <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Coba lagi</span>
+          </button>
         </div>
       ) : (
         <>
@@ -631,30 +816,42 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                 </div>
               </div>
 
-              {/* 4-column Attendance Summary Strip */}
+              {/* 4-column Summary Strip (D.3: Kehadiran, Tugas Belum Dikumpulkan, Izin Aktif, Alpa) */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="bg-white border border-slate-200 rounded-lg p-4">
-                  <div className="text-xs text-slate-500">Total Hadir</div>
+                  <div className="text-xs font-medium text-slate-600">Kehadiran</div>
                   <div className="mt-1 text-2xl font-display font-bold font-mono tabular-nums text-emerald-700">
-                    {data.summary.hadir}
+                    {data.summary.attendanceRate}%
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    {data.summary.hadir} hadir dari {data.summary.total} pertemuan
                   </div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-4">
-                  <div className="text-xs text-slate-500">Izin / Sakit</div>
+                  <div className="text-xs font-medium text-slate-600">Tugas Belum Dikumpulkan</div>
+                  <div className="mt-1 text-2xl font-display font-bold font-mono tabular-nums text-[var(--brand-primary,#0F2A4A)]">
+                    {pendingTasksCount}
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Dari {data.tasks.length} pre-test &amp; tugas aktif
+                  </div>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-lg p-4">
+                  <div className="text-xs font-medium text-slate-600">Izin Aktif</div>
                   <div className="mt-1 text-2xl font-display font-bold font-mono tabular-nums text-amber-700">
-                    {data.summary.izin + data.summary.sakit}
+                    {activeLeavesCount}
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Menunggu / Disetujui ({data.summary.izin + data.summary.sakit} hari tercatat)
                   </div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-4">
-                  <div className="text-xs text-slate-500">Alpa</div>
+                  <div className="text-xs font-medium text-slate-600">Alpa</div>
                   <div className="mt-1 text-2xl font-display font-bold font-mono tabular-nums text-red-700">
                     {data.summary.alpa}
                   </div>
-                </div>
-                <div className="bg-white border border-slate-200 rounded-lg p-4">
-                  <div className="text-xs text-slate-500">Persentase Hadir</div>
-                  <div className="mt-1 text-2xl font-display font-bold font-mono tabular-nums text-[#1D4ED8]">
-                    {data.summary.attendanceRate}%
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    {data.summary.alpa >= 3 ? 'Perlu perhatian BK' : 'Batas aman (<3 Alpa)'}
                   </div>
                 </div>
               </div>
@@ -664,7 +861,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                 <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <Megaphone className="w-4 h-4 text-[var(--brand-primary,#1D4ED8)]" aria-hidden="true" />
+                      <Megaphone className="w-4 h-4 text-[var(--brand-primary,#0F2A4A)]" aria-hidden="true" />
                       <h2 className="font-display font-semibold text-sm text-slate-900">
                         Informasi Terbaru dari Guru ({data.announcements.length})
                       </h2>
@@ -672,7 +869,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                     <button
                       type="button"
                       onClick={() => setActiveTab('informasi')}
-                      className="text-xs font-semibold text-[var(--brand-primary,#1D4ED8)] hover:underline"
+                      className="text-xs font-semibold text-[var(--brand-primary,#0F2A4A)] hover:underline"
                     >
                       Lihat Semua Informasi
                     </button>
@@ -682,7 +879,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                       <div key={ann.id} className="p-3.5 rounded-md bg-slate-50 border border-slate-200 space-y-1">
                         <div className="flex items-center justify-between gap-2 text-[11px]">
                           <StatusTag status={ann.category} />
-                          <span className="text-slate-500 font-mono">
+                          <span className="text-slate-600 font-mono">
                             {new Date(ann.createdAt).toLocaleDateString('id-ID')}
                           </span>
                         </div>
@@ -701,9 +898,9 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                     <h2 className="font-display font-semibold text-base text-slate-900">
                       Presensi Mandiri Lingkungan Sekolah
                     </h2>
-                    <p className="text-xs text-slate-500 mt-1">
+                    <p className="text-xs text-slate-600 mt-1">
                       Batas jarak sekolah diatur Admin: maksimal{' '}
-                      <strong className="font-mono tabular-nums text-slate-800">
+                      <strong className="font-mono tabular-nums text-slate-900">
                         {data.settings.radiusMeters} m
                       </strong>{' '}
                       dari titik koordinat ({data.settings.latitude}, {data.settings.longitude})
@@ -719,6 +916,51 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                     />
                   )}
                 </div>
+
+                {/* Live Distance Info Strip */}
+                {liveRadiusCheck && (
+                  <div className="mb-4 p-4 rounded-lg border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-semibold text-slate-700">Jarak Lokasi Anda ke Sekolah</div>
+                      <div className="text-lg font-display font-bold font-mono tabular-nums text-slate-900">
+                        {liveRadiusCheck.distanceMeters} meter{' '}
+                        <span className="text-xs font-normal text-slate-600">
+                          / batas radius {liveRadiusCheck.maxRadiusMeters} m
+                          {typeof gpsStatus?.accuracy === 'number'
+                            ? ` · akurasi GPS ±${gpsStatus.accuracy} m`
+                            : ''}
+                        </span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleDetectGps}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 rounded-md"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Perbarui GPS</span>
+                    </button>
+                  </div>
+                )}
+
+                {gpsStatus?.errorHint && (
+                  <div
+                    role="alert"
+                    className="mb-4 p-3.5 rounded-md bg-amber-50 border border-amber-300 text-amber-950 flex flex-wrap items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                      <span>{gpsStatus.errorHint}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleDetectGps}
+                      className="px-3 py-1.5 bg-white border border-amber-300 rounded font-semibold text-amber-900 hover:bg-amber-100 shrink-0"
+                    >
+                      Coba lagi GPS
+                    </button>
+                  </div>
+                )}
 
                 {blockedOutOfRadius && liveRadiusCheck && (
                   <div
@@ -741,7 +983,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
 
                 <form onSubmit={handleCheckin} className="space-y-4">
                   <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
-                    <div className="md:col-span-4">
+                    <div className="md:col-span-5">
                       <label
                         htmlFor="checkin-schedule"
                         className="block text-xs font-semibold text-slate-700 mb-1.5"
@@ -793,21 +1035,21 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                       />
                     </div>
 
-                    <div className="md:col-span-4 flex flex-wrap gap-2">
+                    <div className="md:col-span-3 flex flex-wrap gap-2">
                       <button
                         type="button"
                         onClick={handleDetectGps}
                         title="Deteksi GPS Perangkat"
-                        className="px-2.5 py-2 text-xs font-medium border border-slate-300 rounded-md text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                        className="px-3 py-2 text-xs font-semibold border border-slate-300 rounded-md text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                       >
                         <MapPin className="w-4 h-4 inline mr-1" aria-hidden="true" />
-                        GPS
+                        Deteksi GPS
                       </button>
                       <button
                         type="button"
                         onClick={() => setWatchingGps((v) => !v)}
                         title="Pantau Lokasi GPS Realtime"
-                        className={`px-2.5 py-2 text-xs font-medium border rounded-md whitespace-nowrap ${
+                        className={`px-3 py-2 text-xs font-semibold border rounded-md whitespace-nowrap ${
                           watchingGps
                             ? 'bg-emerald-600 text-white border-emerald-700'
                             : 'border-slate-300 text-slate-700 hover:bg-slate-50'
@@ -815,13 +1057,6 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                       >
                         <Radio className="w-3.5 h-3.5 inline mr-1" aria-hidden="true" />
                         {watchingGps ? 'Realtime Aktif' : 'GPS Realtime'}
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={checkingIn || blockedOutOfRadius}
-                        className="flex-1 px-4 py-2 text-xs font-semibold bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white rounded-md transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
-                      >
-                        {checkingIn ? 'Mencatat...' : 'Catat Hadir'}
                       </button>
                     </div>
                   </div>
@@ -836,6 +1071,21 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                       }
                     }}
                   />
+
+                  <button
+                    type="submit"
+                    disabled={checkingIn || blockedOutOfRadius}
+                    className="w-full inline-flex items-center justify-center gap-2.5 px-6 py-3.5 text-base font-bold bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white rounded-lg shadow-sm transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <CalendarCheck className="w-5 h-5" aria-hidden="true" />
+                    <span>
+                      {checkingIn
+                        ? 'Mencatat Presensi...'
+                        : liveRadiusCheck
+                          ? `Presensi Sekarang · Jarak ${liveRadiusCheck.distanceMeters} m`
+                          : 'Presensi Sekarang'}
+                    </span>
+                  </button>
                 </form>
               </section>
 
@@ -845,7 +1095,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                   <h2 className="font-display font-semibold text-base text-slate-900">
                     Riwayat Catatan Kehadiran Saya
                   </h2>
-                  <span className="text-xs text-slate-500 font-mono tabular-nums">
+                  <span className="text-xs text-slate-600 font-mono tabular-nums">
                     {data.attendances.length} catatan
                   </span>
                 </div>
@@ -866,6 +1116,8 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                       <tbody className="divide-y divide-slate-200">
                         {data.attendances.map((att) => {
                           const sch = data.schedules.find((s) => s.id === att.scheduleId);
+                          const displayStatus =
+                            att.lateMinutes && att.lateMinutes > 0 ? 'Terlambat' : att.status;
                           return (
                             <tr key={att.id} className="hover:bg-slate-50">
                               <td className="px-6 py-3 font-mono tabular-nums text-slate-700">{att.date}</td>
@@ -873,11 +1125,11 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                                 {sch?.subject ?? att.scheduleId}
                               </td>
                               <td className="px-6 py-3">
-                                <StatusTag status={att.status} />
+                                <StatusTag status={displayStatus} />
                               </td>
                               <td className="px-6 py-3 text-xs text-slate-600">
                                 {typeof att.distanceMeters === 'number'
-                                  ? `${att.distanceMeters} m dari sekolah`
+                                  ? `${att.distanceMeters} m dari sekolah${att.lateMinutes ? ` · terlambat ${att.lateMinutes} mnt` : ''}`
                                   : att.note || 'Dicatat guru kelas'}
                               </td>
                             </tr>
@@ -895,7 +1147,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
             <div className="space-y-4">
               <div className="bg-white border border-slate-200 rounded-lg p-6">
                 <div className="flex items-center gap-2">
-                  <Megaphone className="w-5 h-5 text-[var(--brand-primary,#1D4ED8)]" aria-hidden="true" />
+                  <Megaphone className="w-5 h-5 text-[var(--brand-primary,#0F2A4A)]" aria-hidden="true" />
                   <h2 className="font-display font-semibold text-base text-slate-900">
                     Informasi &amp; Pengumuman dari Guru
                   </h2>
@@ -1027,14 +1279,29 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
 
                   <div>
                     <label htmlFor="stu-leave-file" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Lampiran Bukti / Surat Dokter (opsional, maks 2 MB)
+                      Lampiran Bukti / Surat Dokter (PDF, PNG, JPG, WEBP — maks 2 MB)
                     </label>
                     <input
                       id="stu-leave-file"
                       type="file"
+                      accept=".pdf,.png,.jpg,.jpeg,.webp"
                       onChange={handleLeaveFileChange}
                       className="w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded file:border file:border-slate-300 file:bg-slate-50 file:text-xs file:font-medium"
                     />
+                    {leaveFileProgress !== null && (
+                      <div className="mt-2 space-y-1">
+                        <div className="flex items-center justify-between text-[11px] text-slate-600">
+                          <span>{leaveFileProgress < 100 ? 'Memproses berkas...' : 'Berkas siap dikirim'}</span>
+                          <span className="font-mono">{leaveFileProgress}%</span>
+                        </div>
+                        <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-[var(--brand-primary,#0F2A4A)] transition-all"
+                            style={{ width: `${leaveFileProgress}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
                     {leaveFile && (
                       <div className="mt-1 text-xs text-emerald-700">Terlampir: {leaveFile.name}</div>
                     )}
@@ -1043,7 +1310,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                   <button
                     type="submit"
                     disabled={submittingLeave}
-                    className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md transition-colors disabled:opacity-60"
+                    className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md transition-colors disabled:opacity-60"
                   >
                     <Send className="w-4 h-4" aria-hidden="true" />
                     <span>{submittingLeave ? 'Mengirim...' : 'Kirim Pengajuan Izin'}</span>
@@ -1181,7 +1448,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                             <button
                               type="button"
                               onClick={() => setActiveTaskId(isOpen ? null : task.id)}
-                              className="px-3.5 py-2 text-xs font-semibold bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white rounded-md transition-colors whitespace-nowrap"
+                              className="px-3.5 py-2 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white rounded-md transition-colors whitespace-nowrap"
                             >
                               {isOpen
                                 ? 'Tutup'
@@ -1218,7 +1485,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                               <button
                                 type="button"
                                 onClick={() => downloadAuthenticatedUpload(sub.filePath!, sub.fileName!)}
-                                className="text-[var(--brand-primary,#1D4ED8)] font-medium hover:underline"
+                                className="text-[var(--brand-primary,#0F2A4A)] font-medium hover:underline"
                               >
                                 Unduh Berkas Saya
                               </button>
@@ -1245,7 +1512,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                                 <button
                                   type="button"
                                   onClick={() => handleStartPretest(task)}
-                                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-xs font-semibold rounded-md"
+                                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-xs font-semibold rounded-md"
                                 >
                                   <Clock className="w-4 h-4" aria-hidden="true" />
                                   <span>Mulai Kerjakan Pre-test ({durationMins} Menit)</span>
@@ -1272,15 +1539,20 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                                             {formatTimerSeconds(remainingSecs)}
                                           </strong>
                                         </div>
-                                        <div
-                                          data-violation-count={violations.length}
-                                          className={`text-xs font-semibold px-2.5 py-1 rounded ${
-                                            violations.length > 0
-                                              ? 'bg-red-600 text-white'
-                                              : 'bg-slate-800 text-slate-300'
-                                          }`}
-                                        >
-                                          Status Pengawas: {violations.length} pelanggaran keluar aplikasi
+                                        <div className="flex flex-wrap items-center gap-2">
+                                          <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-900/60 border border-emerald-700 text-emerald-200">
+                                            Tersimpan otomatis
+                                          </span>
+                                          <div
+                                            data-violation-count={violations.length}
+                                            className={`text-xs font-semibold px-2.5 py-1 rounded ${
+                                              violations.length > 0
+                                                ? 'bg-red-600 text-white'
+                                                : 'bg-slate-800 text-slate-300'
+                                            }`}
+                                          >
+                                            Status Pengawas: {violations.length} pelanggaran keluar aplikasi
+                                          </div>
                                         </div>
                                       </div>
                                     )}
@@ -1298,7 +1570,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                                                 key={optIdx}
                                                 className={`flex items-center gap-2.5 p-2.5 rounded border text-sm cursor-pointer ${
                                                   selected
-                                                    ? 'border-[var(--brand-primary,#1D4ED8)] bg-blue-50 text-slate-900 font-medium'
+                                                    ? 'border-[var(--brand-primary,#0F2A4A)] bg-slate-100 text-slate-900 font-medium'
                                                     : 'border-slate-200 bg-white text-slate-700'
                                                 }`}
                                               >
@@ -1311,6 +1583,11 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                                                     const next = [...answers];
                                                     next[qIdx] = optIdx;
                                                     setPretestAnswers({ ...pretestAnswers, [task.id]: next });
+                                                    writePretestDraft(user.id, task.id, {
+                                                      answers: next,
+                                                      startedAt: startedAtMap[task.id] ?? Date.now(),
+                                                      violations,
+                                                    });
                                                   }}
                                                 />
                                                 <span>{opt}</span>
@@ -1324,7 +1601,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                                       <button
                                         type="submit"
                                         disabled={submittingTask}
-                                        className="inline-flex items-center gap-2 px-4 py-2.5 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md"
+                                        className="inline-flex items-center gap-2 px-4 py-2.5 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-60"
                                       >
                                         <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
                                         <span>{submittingTask ? 'Menilai...' : 'Kumpulkan Jawaban Pre-test'}</span>
@@ -1340,117 +1617,129 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                                       >
                                         Unggah Berkas Tugas (PDF, DOCX, ZIP, Gambar — maks 2 MB)
                                       </label>
-                                      <input
-                                        id={`upload-${task.id}`}
-                                        type="file"
-                                        onChange={handleTaskFileChange}
-                                        className="w-full text-xs text-slate-600 file:mr-3 file:py-2 file:px-3.5 file:rounded file:border file:border-slate-300 file:bg-slate-50 file:text-xs file:font-semibold"
-                                      />
-                                      {taskFile && (
-                                        <div className="mt-1.5 text-xs text-emerald-700">
-                                          Siap diunggah: {taskFile.name}
-                                        </div>
-                                      )}
-                                    </div>
-                                    <div>
-                                      <label
-                                        htmlFor={`note-${task.id}`}
-                                        className="block text-xs font-semibold text-slate-700 mb-1.5"
+                                        <input
+                                          id={`upload-${task.id}`}
+                                          type="file"
+                                          accept=".pdf,.png,.jpg,.jpeg,.webp,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.zip"
+                                          onChange={handleTaskFileChange}
+                                          className="w-full text-xs text-slate-600 file:mr-3 file:py-2 file:px-3.5 file:rounded file:border file:border-slate-300 file:bg-slate-50 file:text-xs file:font-semibold"
+                                        />
+                                        {taskFileProgress !== null && (
+                                          <div className="mt-2 space-y-1">
+                                            <div className="flex items-center justify-between text-[11px] text-slate-600">
+                                              <span>{taskFileProgress < 100 ? 'Memproses berkas...' : 'Berkas siap diunggah'}</span>
+                                              <span className="font-mono">{taskFileProgress}%</span>
+                                            </div>
+                                            <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                                              <div
+                                                className="h-full bg-[var(--brand-primary,#0F2A4A)] transition-all"
+                                                style={{ width: `${taskFileProgress}%` }}
+                                              />
+                                            </div>
+                                          </div>
+                                        )}
+                                        {taskFile && (
+                                          <div className="mt-1.5 text-xs text-emerald-700">
+                                            Siap diunggah: {taskFile.name}
+                                          </div>
+                                        )}
+                                      </div>
+                                      <div>
+                                        <label
+                                          htmlFor={`note-${task.id}`}
+                                          className="block text-xs font-semibold text-slate-700 mb-1.5"
+                                        >
+                                          Catatan atau Jawaban Teks
+                                        </label>
+                                        <textarea
+                                          id={`note-${task.id}`}
+                                          rows={3}
+                                          value={taskNote}
+                                          onChange={(e) => setTaskNote(e.target.value)}
+                                          placeholder="Tuliskan ringkasan pekerjaan atau tautan repository jika ada..."
+                                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                                        />
+                                      </div>
+                                      <button
+                                        type="submit"
+                                        disabled={submittingTask}
+                                        className="inline-flex items-center gap-2 px-4 py-2.5 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-60"
                                       >
-                                        Catatan atau Jawaban Teks
-                                      </label>
-                                      <textarea
-                                        id={`note-${task.id}`}
-                                        rows={3}
-                                        value={taskNote}
-                                        onChange={(e) => setTaskNote(e.target.value)}
-                                        placeholder="Tuliskan ringkasan pekerjaan atau tautan repository jika ada..."
-                                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
-                                      />
+                                        <FileUp className="w-4 h-4" aria-hidden="true" />
+                                        <span>{submittingTask ? 'Mengunggah...' : 'Kirim & Upload Tugas'}</span>
+                                      </button>
                                     </div>
-                                    <button
-                                      type="submit"
-                                      disabled={submittingTask}
-                                      className="inline-flex items-center gap-2 px-4 py-2.5 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md"
-                                    >
-                                      <FileUp className="w-4 h-4" aria-hidden="true" />
-                                      <span>{submittingTask ? 'Mengunggah...' : 'Kirim & Upload Tugas'}</span>
-                                    </button>
-                                  </div>
-                                )}
-                              </form>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
+                                  )}
+                                </form>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
-          {activeTab === 'sandi' && (
-            <div className="max-w-lg bg-white border border-slate-200 rounded-lg p-6">
-              <h2 className="font-display font-semibold text-base text-slate-900 mb-1">
-                Ubah Kata Sandi Login
-              </h2>
-              <p className="text-xs text-slate-500 mb-5">
-                Perbarui kata sandi akun NISN <span className="font-mono">{data.student.nis}</span> Anda secara berkala.
-              </p>
+            {activeTab === 'sandi' && (
+              <div className="max-w-lg bg-white border border-slate-200 rounded-lg p-6">
+                <h2 className="font-display font-semibold text-base text-slate-900 mb-1">
+                  Ubah Kata Sandi Login
+                </h2>
+                <p className="text-xs text-slate-600 mb-5">
+                  Perbarui kata sandi akun NISN <span className="font-mono">{data.student.nis}</span> Anda secara berkala.
+                </p>
 
-              <form onSubmit={handlePasswordSubmit} className="space-y-4">
-                <div>
-                  <label htmlFor="stu-old-pass" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Kata Sandi Saat Ini
-                  </label>
-                  <input
-                    id="stu-old-pass"
-                    type="password"
-                    value={currentPassword}
-                    onChange={(e) => setCurrentPassword(e.target.value)}
-                    className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-md"
-                    required
-                  />
-                </div>
-                <div>
-                  <label htmlFor="stu-new-pass" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Kata Sandi Baru (min. 6 karakter)
-                  </label>
-                  <input
-                    id="stu-new-pass"
-                    type="password"
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-md"
-                    required
-                  />
-                </div>
-                <div>
-                  <label htmlFor="stu-conf-pass" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Konfirmasi Kata Sandi Baru
-                  </label>
-                  <input
-                    id="stu-conf-pass"
-                    type="password"
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-md"
-                    required
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={savingPassword}
-                  className="px-4 py-2.5 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md"
-                >
-                  {savingPassword ? 'Menyimpan...' : 'Simpan Kata Sandi Baru'}
-                </button>
-              </form>
-            </div>
-          )}
-        </>
-      )}
-    </PortalShell>
-  );
-}
+                <form onSubmit={handlePasswordSubmit} className="space-y-4">
+                  <div>
+                    <label htmlFor="stu-old-pass" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Kata Sandi Saat Ini
+                    </label>
+                    <PasswordInput
+                      id="stu-old-pass"
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
+                      autoComplete="current-password"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="stu-new-pass" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Kata Sandi Baru (min. 6 karakter)
+                    </label>
+                    <PasswordInput
+                      id="stu-new-pass"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      autoComplete="new-password"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="stu-conf-pass" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Konfirmasi Kata Sandi Baru
+                    </label>
+                    <PasswordInput
+                      id="stu-conf-pass"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      autoComplete="new-password"
+                      required
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={savingPassword}
+                    className="px-4 py-2.5 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-60"
+                  >
+                    {savingPassword ? 'Menyimpan...' : 'Simpan Kata Sandi Baru'}
+                  </button>
+                </form>
+              </div>
+            )}
+          </>
+        )}
+      </PortalShell>
+    );
+  }

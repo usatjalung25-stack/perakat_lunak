@@ -149,7 +149,7 @@ export function TeacherQrPanel({
     <div className="bg-slate-50 border border-slate-200 rounded-lg p-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-start gap-3">
-          <div className="w-10 h-10 rounded-lg bg-[#1D4ED8]/10 text-[#1D4ED8] flex items-center justify-center shrink-0">
+          <div className="w-10 h-10 rounded-lg bg-[var(--brand-primary,#0F2A4A)]/10 text-[var(--brand-primary,#0F2A4A)] flex items-center justify-center shrink-0">
             <QrCode className="w-5 h-5" aria-hidden="true" />
           </div>
           <div>
@@ -168,7 +168,7 @@ export function TeacherQrPanel({
             type="button"
             onClick={handleStartQr}
             disabled={!scheduleId}
-            className="inline-flex items-center gap-2 px-4 py-2 bg-[#1D4ED8] hover:bg-blue-700 text-white text-xs font-semibold rounded-md transition-colors shrink-0"
+            className="inline-flex items-center gap-2 px-4 py-2 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-xs font-semibold rounded-md transition-colors shrink-0"
           >
             <QrCode className="w-4 h-4" aria-hidden="true" />
             <span>Tampilkan QR Presensi (30 Detik)</span>
@@ -223,7 +223,7 @@ export function TeacherQrPanel({
               <a
                 href={qrDataUrl}
                 download={`qr-${scheduleId}-${session.code}.png`}
-                className="mt-2 text-xs text-[#1D4ED8] font-medium hover:underline"
+                className="mt-2 text-xs text-[var(--brand-primary,#0F2A4A)] font-medium hover:underline"
               >
                 Unduh Gambar QR
               </a>
@@ -238,7 +238,7 @@ export function TeacherQrPanel({
                 </div>
                 <div
                   data-testid="teacher-qr-code"
-                  className="mt-1 font-mono font-bold text-3xl tracking-[0.22em] text-[#1D4ED8] select-all"
+                  className="mt-1 font-mono font-bold text-3xl tracking-[0.22em] text-[var(--brand-primary,#0F2A4A)] select-all"
                 >
                   {session.code}
                 </div>
@@ -270,7 +270,7 @@ export function TeacherQrPanel({
               <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
                 <div
                   className={`h-full transition-all duration-300 ${
-                    remainingSeconds <= 5 ? 'bg-red-600' : 'bg-[#1D4ED8]'
+                    remainingSeconds <= 5 ? 'bg-red-600' : 'bg-[var(--brand-primary,#0F2A4A)]'
                   }`}
                   style={{ width: `${progressPct}%` }}
                 />

@@ -80,7 +80,7 @@ function InteractiveMapSurface({
   longitude,
   radiusMeters,
   schoolName,
-  primaryColor = '#1D4ED8',
+  primaryColor = '#0F2A4A',
   liveCoords,
   onSelectCoordinates,
 }: SchoolLocationMapProps & { liveCoords: { lat: number; lng: number } | null }) {
@@ -239,7 +239,7 @@ export function SchoolLocationMap(props: SchoolLocationMapProps) {
             <button
               type="button"
               onClick={() => props.onSelectCoordinates(liveCoords.lat, liveCoords.lng)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded bg-[var(--brand-primary,#1D4ED8)] text-white hover:opacity-90"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded bg-[var(--brand-primary,#0F2A4A)] text-white hover:opacity-90"
             >
               <Crosshair className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Jadikan Lokasi Sekolah ({liveCoords.lat}, {liveCoords.lng})</span>
