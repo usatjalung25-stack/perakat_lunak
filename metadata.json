@@ -1,0 +1,10 @@
+{
+  "name": "Remix SIAKAD E-Learning \u0026 Presensi Siswa",
+  "description": "Portal web akademik bergaya LMS untuk presensi berbasis radius sekolah, perizinan siswa digital, notifikasi orang tua, pembinaan BK, serta pre-test dan pengumpulan tugas.",
+  "requestFramePermissions": [
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

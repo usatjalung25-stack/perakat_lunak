@@ -1,0 +1,2046 @@
+import express, { type NextFunction, type Request, type Response } from 'express';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import {
+  hashPassword,
+  LoginRateLimiter,
+  requireAuth,
+  signSessionToken,
+  verifyConstantTimeSecret,
+  verifyPassword,
+  type AuthenticatedRequest,
+} from './auth.ts';
+import {
+  deleteQrSessionAsync,
+  ensureStoreReady,
+  getDb,
+  getPersistenceMode,
+  getQrSessionAsync,
+  inferMimeFromFilename,
+  isServerlessRuntime,
+  readSafeUploadBufferAsync,
+  saveDbAsync,
+  saveSafeUploadFileAsync,
+  setQrSessionAsync,
+  toPublicUser,
+} from './store.ts';
+import { generatePretestFromMaterial } from './gemini.ts';
+import {
+  buildQrPayload,
+  canTeacherEditAttendance,
+  checkSchoolRadius,
+  computeClassRecap,
+  computeStudentAttendanceSummary,
+  countMonthlyAlpa,
+  formatLocalYmd,
+  generateRandomAccessCode,
+  gradePretest,
+  isAssignmentLate,
+  isHexColor,
+  isValidCoordinate,
+  parseQrPayload,
+  QR_ROTATION_INTERVAL_MS,
+  validateLeaveSubmission,
+  verifyQrOrCodeInput,
+} from '../src/shared/domain.ts';
+import type {
+  AnnouncementCategory,
+  AnnouncementItem,
+  AttendanceStatus,
+  LearningTask,
+  PortalBranding,
+  PretestQuestion,
+  QrAttendanceSession,
+  TaskSubmission,
+  UserRole,
+} from '../src/shared/types.ts';
+
+const QR_SIGNING_SECRET = crypto.randomBytes(32);
+const loginRateLimiter = new LoginRateLimiter();
+
+function getSchoolTodayYmd(now: Date = new Date()): string {
+  const configuredTz = (process.env.SCHOOL_TIMEZONE ?? '').trim();
+  const tz = configuredTz || (isServerlessRuntime() ? 'Asia/Jakarta' : '');
+  if (tz) {
+    try {
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: tz,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(now);
+    } catch {
+      // Fallback to local calendar date if invalid timezone string
+    }
+  }
+  return formatLocalYmd(now);
+}
+
+function makeQrSessionKey(scheduleId: string, date: string): string {
+  return `${scheduleId}:${date}`;
+}
+
+async function createFreshQrSession(
+  scheduleId: string,
+  date: string,
+  nowMs: number = Date.now(),
+): Promise<QrAttendanceSession> {
+  const code = generateRandomAccessCode(6);
+  const sig = crypto
+    .createHmac('sha256', QR_SIGNING_SECRET)
+    .update(`${scheduleId}:${date}:${code}:${nowMs}`)
+    .digest('hex')
+    .slice(0, 12);
+  const session: QrAttendanceSession = {
+    scheduleId,
+    date,
+    code,
+    qrPayload: buildQrPayload(scheduleId, date, code, sig),
+    issuedAt: nowMs,
+    expiresAt: nowMs + QR_ROTATION_INTERVAL_MS,
+  };
+  await setQrSessionAsync(makeQrSessionKey(scheduleId, date), session);
+  return session;
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function pickPublicBranding(settings: PortalBranding): PortalBranding {
+  return {
+    schoolName: settings.schoolName,
+    academicTerm: settings.academicTerm,
+    portalTitle: settings.portalTitle || 'SIAKAD E-Learning',
+    heroHeadline: settings.heroHeadline || 'Portal Presensi, Perizinan & Pembelajaran Digital',
+    primaryColor: settings.primaryColor || '#1D4ED8',
+    sidebarColor: settings.sidebarColor || '#0F2A4A',
+    logoUrl: settings.logoUrl || '',
+  };
+}
+
+function asyncHandler(
+  fn: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void> | void,
+) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req as AuthenticatedRequest, res, next)).catch(next);
+  };
+}
+
+export function createApiApp(): express.Express {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '8mb' }));
+
+  // Baseline security headers (preserve iframe embed compatibility for AI Studio Preview)
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=()');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    if (req.path.startsWith('/api/') && !req.path.startsWith('/api/public/')) {
+      res.setHeader('Cache-Control', 'no-store, private');
+    }
+    next();
+  });
+
+  // Ensure persistent/cloud store & runtime secret are ready for every API request
+  app.use('/api', asyncHandler(async (_req, _res, next) => {
+    await ensureStoreReady();
+    next();
+  }));
+
+  // Public health check endpoint
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      persistence: getPersistenceMode(),
+      vercel: isServerlessRuntime(),
+    });
+  });
+
+  // Public portal branding & logo
+  app.get('/api/branding', (_req, res) => {
+    const db = getDb();
+    res.json({ branding: pickPublicBranding(db.settings) });
+  });
+
+  app.get('/api/public/logo/:filename', asyncHandler(async (req, res) => {
+    const requested = String(req.params.filename || '');
+    if (!/\.(png|jpe?g|webp|svg)$/i.test(requested)) {
+      res.status(400).json({ error: 'Format logo tidak diizinkan.' });
+      return;
+    }
+    const buf = await readSafeUploadBufferAsync(requested);
+    if (!buf) {
+      res.status(404).json({ error: 'Logo tidak ditemukan.' });
+      return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', inferMimeFromFilename(requested));
+    res.send(buf);
+  }));
+
+  // Health & Admin configuration status
+  app.get('/api/auth/admin-status', (_req, res) => {
+    const db = getDb();
+    const adminUser = db.users.find((u) => u.role === 'admin');
+    const envPasscode = (process.env.ADMIN_PASSCODE ?? '').trim();
+    res.json({
+      envConfigured: envPasscode.length > 0,
+      claimed: Boolean(adminUser && adminUser.passwordHash.length > 0) || envPasscode.length > 0,
+      ...pickPublicBranding(db.settings),
+    });
+  });
+
+  // Legacy first-run claim route locked down once Admin account is configured
+  app.post('/api/auth/claim-admin', (_req, res) => {
+    res.status(403).json({
+      error: 'Aktivasi awal dinonaktifkan. Silakan masuk menggunakan akun Administrator terdaftar.',
+    });
+  });
+
+  // Unified Login (NISN / NIP / Username + Password) with brute-force rate limiting
+  app.post('/api/auth/login', (req, res) => {
+    const { identifier, password } = req.body as { identifier?: string; password?: string };
+    if (typeof identifier !== 'string' || typeof password !== 'string' || !identifier.trim() || !password) {
+      res.status(400).json({ error: 'NISN / ID Pengguna dan kata sandi wajib diisi.' });
+      return;
+    }
+
+    const cleanId = identifier.trim();
+    const rateKey = `${req.ip || 'unknown'}:${cleanId.toLowerCase()}`;
+    const limitStatus = loginRateLimiter.isBlocked(rateKey);
+    if (limitStatus.blocked) {
+      res.setHeader('Retry-After', String(limitStatus.retryAfterSeconds));
+      res.status(429).json({
+        error: `Terlalu banyak percobaan masuk yang gagal. Coba lagi dalam ${Math.ceil(limitStatus.retryAfterSeconds / 60)} menit.`,
+      });
+      return;
+    }
+
+    const db = getDb();
+    const user = db.users.find(
+      (u) => u.active && (u.nisnOrNip === cleanId || u.username.toLowerCase() === cleanId.toLowerCase()),
+    );
+
+    if (!user) {
+      loginRateLimiter.recordFailure(rateKey);
+      res.status(401).json({ error: 'ID Pengguna atau kata sandi salah.' });
+      return;
+    }
+
+    let authenticated = false;
+    if (user.role === 'admin') {
+      const envPasscode = (process.env.ADMIN_PASSCODE ?? '').trim();
+      if (envPasscode.length > 0) {
+        authenticated = verifyConstantTimeSecret(password, envPasscode);
+      } else if (user.passwordHash) {
+        authenticated = verifyPassword(password, user.passwordHash);
+      }
+    } else {
+      authenticated = verifyPassword(password, user.passwordHash);
+    }
+
+    if (!authenticated) {
+      loginRateLimiter.recordFailure(rateKey);
+      res.status(401).json({ error: 'ID Pengguna atau kata sandi salah.' });
+      return;
+    }
+
+    loginRateLimiter.clear(rateKey);
+    const token = signSessionToken({
+      userId: user.id,
+      username: user.username,
+      role: user.role,
+    });
+
+    res.json({ token, user: toPublicUser(db, user) });
+  });
+
+  // Current user profile
+  app.get('/api/auth/me', requireAuth(), (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const user = db.users.find((u) => u.id === req.authUser!.userId);
+    if (!user) {
+      res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
+      return;
+    }
+    res.json({ user: toPublicUser(db, user) });
+  });
+
+  // Change password (all roles, especially Siswa who can edit sandi login)
+  app.post('/api/auth/change-password', requireAuth(), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { currentPassword, newPassword } = req.body as {
+      currentPassword?: string;
+      newPassword?: string;
+    };
+
+    if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
+      res.status(400).json({ error: 'Kata sandi lama dan baru wajib diisi.' });
+      return;
+    }
+    if (newPassword.trim().length < 6) {
+      res.status(400).json({ error: 'Kata sandi baru minimal 6 karakter.' });
+      return;
+    }
+
+    const db = getDb();
+    const user = db.users.find((u) => u.id === req.authUser!.userId);
+    if (!user) {
+      res.status(404).json({ error: 'Akun tidak ditemukan.' });
+      return;
+    }
+
+    if (user.role === 'admin' && (process.env.ADMIN_PASSCODE ?? '').trim().length > 0) {
+      res.status(400).json({ error: 'Kata sandi Admin dikelola oleh environment server.' });
+      return;
+    }
+
+    if (!verifyPassword(currentPassword, user.passwordHash)) {
+      res.status(400).json({ error: 'Kata sandi lama tidak cocok.' });
+      return;
+    }
+
+    user.passwordHash = hashPassword(newPassword.trim());
+    await saveDbAsync(db);
+    res.json({ ok: true, message: 'Kata sandi berhasil diperbarui.' });
+  }));
+
+  // School settings (readable by all authenticated users for geofencing display)
+  app.get('/api/settings/school', requireAuth(), (_req, res) => {
+    const db = getDb();
+    res.json({ settings: db.settings });
+  });
+
+  // Admin: update geofence radius & school coordinates
+  app.put('/api/admin/settings/school', requireAuth('admin'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { schoolName, academicTerm, latitude, longitude, radiusMeters, strictGeofence } = req.body as {
+      schoolName?: string;
+      academicTerm?: string;
+      latitude?: number;
+      longitude?: number;
+      radiusMeters?: number;
+      strictGeofence?: boolean;
+    };
+
+    const lat = Number(latitude);
+    const lon = Number(longitude);
+    const rad = Number(radiusMeters);
+
+    if (!isValidCoordinate(lat, lon)) {
+      res.status(400).json({ error: 'Koordinat lintang dan bujur sekolah tidak valid.' });
+      return;
+    }
+    if (!Number.isFinite(rad) || rad < 20 || rad > 5000) {
+      res.status(400).json({ error: 'Radius lingkungan sekolah harus antara 20 sampai 5000 meter.' });
+      return;
+    }
+
+    const db = getDb();
+    const adminUser = db.users.find((u) => u.id === req.authUser!.userId);
+    db.settings = {
+      ...db.settings,
+      schoolName: typeof schoolName === 'string' && schoolName.trim() ? schoolName.trim() : db.settings.schoolName,
+      academicTerm: typeof academicTerm === 'string' && academicTerm.trim() ? academicTerm.trim() : db.settings.academicTerm,
+      latitude: lat,
+      longitude: lon,
+      radiusMeters: Math.round(rad),
+      strictGeofence: Boolean(strictGeofence),
+      updatedAt: new Date().toISOString(),
+      updatedBy: adminUser?.name ?? 'Admin',
+    };
+    await saveDbAsync(db);
+    res.json({ settings: db.settings });
+  }));
+
+  // Admin: update portal appearance, colors, and custom school logo
+  app.put('/api/admin/settings/appearance', requireAuth('admin'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const {
+      portalTitle,
+      heroHeadline,
+      schoolName,
+      academicTerm,
+      primaryColor,
+      sidebarColor,
+      logoName,
+      logoBase64,
+      resetLogo,
+    } = req.body as {
+      portalTitle?: string;
+      heroHeadline?: string;
+      schoolName?: string;
+      academicTerm?: string;
+      primaryColor?: string;
+      sidebarColor?: string;
+      logoName?: string;
+      logoBase64?: string;
+      resetLogo?: boolean;
+    };
+
+    const db = getDb();
+    const adminUser = db.users.find((u) => u.id === req.authUser!.userId);
+
+    if (primaryColor && !isHexColor(primaryColor)) {
+      res.status(400).json({ error: 'Warna utama harus format hex valid (misal #1D4ED8).' });
+      return;
+    }
+    if (sidebarColor && !isHexColor(sidebarColor)) {
+      res.status(400).json({ error: 'Warna sidebar harus format hex valid (misal #0F2A4A).' });
+      return;
+    }
+
+    let nextLogoUrl = db.settings.logoUrl ?? '';
+    if (resetLogo) {
+      nextLogoUrl = '';
+    } else if (logoName && logoBase64) {
+      if (!/\.(png|jpe?g|webp|svg)$/i.test(logoName)) {
+        res.status(400).json({ error: 'Logo harus berformat PNG, JPG, WEBP, atau SVG.' });
+        return;
+      }
+      try {
+        const saved = await saveSafeUploadFileAsync(logoName, logoBase64);
+        nextLogoUrl = `/api/public/logo/${saved.storedFileName}`;
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menyimpan logo.' });
+        return;
+      }
+    }
+
+    db.settings = {
+      ...db.settings,
+      portalTitle: portalTitle?.trim() || db.settings.portalTitle,
+      heroHeadline: heroHeadline?.trim() || db.settings.heroHeadline,
+      schoolName: schoolName?.trim() || db.settings.schoolName,
+      academicTerm: academicTerm?.trim() || db.settings.academicTerm,
+      primaryColor: primaryColor?.trim() || db.settings.primaryColor,
+      sidebarColor: sidebarColor?.trim() || db.settings.sidebarColor,
+      logoUrl: nextLogoUrl,
+      updatedAt: new Date().toISOString(),
+      updatedBy: adminUser?.name ?? 'Admin',
+    };
+    await saveDbAsync(db);
+    res.json({ settings: db.settings, branding: pickPublicBranding(db.settings) });
+  }));
+
+  // Notifications for logged-in user
+  app.get('/api/notifications', requireAuth(), (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const list = db.notifications
+      .filter((n) => n.recipientUserId === req.authUser!.userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    res.json({ notifications: list });
+  });
+
+  app.post('/api/notifications/:id/read', requireAuth(), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const notif = db.notifications.find(
+      (n) => n.id === req.params.id && n.recipientUserId === req.authUser!.userId,
+    );
+    if (!notif) {
+      res.status(404).json({ error: 'Notifikasi tidak ditemukan.' });
+      return;
+    }
+    notif.read = true;
+    await saveDbAsync(db);
+    res.json({ ok: true });
+  }));
+
+  // File download for uploaded assignments & leave attachments (authenticated, role/ownership checked, path confined)
+  app.get('/api/uploads/:filename', requireAuth(), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const safeName = path.basename(String(req.params.filename));
+    const buf = await readSafeUploadBufferAsync(safeName);
+    if (!buf) {
+      res.status(404).json({ error: 'Berkas lampiran tidak ditemukan.' });
+      return;
+    }
+
+    const db = getDb();
+    const auth = req.authUser!;
+    let allowed = auth.role === 'admin' || auth.role === 'guru';
+
+    if (!allowed && auth.role === 'siswa') {
+      const stu = db.students.find((s) => s.userId === auth.userId);
+      if (stu) {
+        allowed =
+          db.leaves.some((l) => l.nis === stu.nis && l.attachmentPath === safeName) ||
+          db.submissions.some((s) => s.nis === stu.nis && s.filePath === safeName);
+      }
+    } else if (!allowed && auth.role === 'orang_tua') {
+      const parent = db.parents.find((p) => p.userId === auth.userId);
+      if (parent) {
+        allowed = db.leaves.some(
+          (l) => parent.childNisList.includes(l.nis) && l.attachmentPath === safeName,
+        );
+      }
+    }
+
+    if (!allowed) {
+      res.status(403).json({ error: 'Anda tidak memiliki hak akses ke lampiran ini.' });
+      return;
+    }
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', inferMimeFromFilename(safeName));
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName.replace(/"/g, '')}"`);
+    res.send(buf);
+  }));
+
+  // ---------------- SISWA / MAHASISWA ENDPOINTS ----------------
+  app.get('/api/student/dashboard', requireAuth('siswa'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const student = db.students.find((s) => s.userId === req.authUser!.userId);
+    if (!student) {
+      res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
+      return;
+    }
+    const classroom = db.classes.find((c) => c.id === student.classId);
+    const schedules = db.schedules
+      .filter((sc) => sc.classId === student.classId)
+      .map((sc) => {
+        const teacher = db.teachers.find((t) => t.id === sc.teacherId);
+        const teacherUser = teacher ? db.users.find((u) => u.id === teacher.userId) : undefined;
+        return { ...sc, teacherName: teacherUser?.name ?? '-' };
+      });
+    const attendances = db.attendances
+      .filter((a) => a.nis === student.nis)
+      .sort((a, b) => b.date.localeCompare(a.date));
+    const summary = computeStudentAttendanceSummary(db.attendances, student.nis);
+    const leaves = db.leaves
+      .filter((l) => l.nis === student.nis)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const tasks = db.tasks
+      .filter((t) => t.classId === 'ALL' || t.classId === student.classId)
+      .map((t) => {
+        const sub = db.submissions.find((s) => s.taskId === t.id && s.nis === student.nis);
+        const safeQuestions = t.questions?.map((q) => ({
+          id: q.id,
+          prompt: q.prompt,
+          options: q.options,
+          correctIndex: sub ? q.correctIndex : -1,
+        }));
+        return {
+          ...t,
+          questions: safeQuestions,
+          mySubmission: sub ?? null,
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const notifications = db.notifications
+      .filter((n) => n.recipientUserId === req.authUser!.userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const todayYmd = getSchoolTodayYmd();
+    const nowMs = Date.now();
+    const activeQrScheduleIds: string[] = [];
+    for (const sc of schedules) {
+      const s = await getQrSessionAsync(makeQrSessionKey(sc.id, todayYmd));
+      if (s && nowMs <= s.expiresAt) {
+        activeQrScheduleIds.push(sc.id);
+      }
+    }
+
+    const announcements = (db.announcements ?? [])
+      .filter((a) => a.classId === 'ALL' || a.classId === student.classId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    res.json({
+      student: { ...student, className: classroom?.name ?? '-' },
+      settings: db.settings,
+      schedules,
+      activeQrScheduleIds,
+      attendances,
+      summary,
+      leaves,
+      announcements,
+      tasks,
+      notifications,
+    });
+  }));
+
+  // Student check-in attendance within school geofence radius + Teacher's 30s QR / Sandi verification
+  app.post('/api/student/attendance/checkin', requireAuth('siswa'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { scheduleId, latitude, longitude, qrOrCode } = req.body as {
+      scheduleId?: string;
+      latitude?: number;
+      longitude?: number;
+      qrOrCode?: string;
+    };
+
+    const db = getDb();
+    const student = db.students.find((s) => s.userId === req.authUser!.userId);
+    if (!student) {
+      res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
+      return;
+    }
+
+    const parsedQr = typeof qrOrCode === 'string' ? parseQrPayload(qrOrCode) : null;
+    const effectiveScheduleId = parsedQr?.scheduleId || scheduleId;
+
+    const schedule = db.schedules.find(
+      (sc) => sc.id === effectiveScheduleId && sc.classId === student.classId,
+    );
+    if (!schedule) {
+      res.status(404).json({ error: 'Jadwal pelajaran tidak ditemukan untuk kelas Anda.' });
+      return;
+    }
+
+    const todayYmd = getSchoolTodayYmd();
+    const nowMs = Date.now();
+    const activeSession = await getQrSessionAsync(makeQrSessionKey(schedule.id, todayYmd));
+    const qrCheck = verifyQrOrCodeInput(
+      activeSession,
+      {
+        scheduleId: schedule.id,
+        date: todayYmd,
+        qrOrCode: typeof qrOrCode === 'string' ? qrOrCode : '',
+      },
+      nowMs,
+    );
+    if (!qrCheck.valid) {
+      res.status(403).json({ error: qrCheck.error });
+      return;
+    }
+
+    const lat = Number(latitude);
+    const lon = Number(longitude);
+    if (!isValidCoordinate(lat, lon)) {
+      res.status(400).json({ error: 'Koordinat lokasi GPS diperlukan untuk presensi.' });
+      return;
+    }
+
+    const radiusCheck = checkSchoolRadius(lat, lon, db.settings);
+    if (db.settings.strictGeofence && !radiusCheck.withinRadius) {
+      res.status(403).json({
+        error: `Lokasi Anda berjarak ${radiusCheck.distanceMeters} m dari sekolah (batas maksimal ${radiusCheck.maxRadiusMeters} m). Silakan presensi di area lingkungan sekolah.`,
+        distanceMeters: radiusCheck.distanceMeters,
+        maxRadiusMeters: radiusCheck.maxRadiusMeters,
+      });
+      return;
+    }
+
+    const existing = db.attendances.find(
+      (a) => a.nis === student.nis && a.scheduleId === schedule.id && a.date === todayYmd,
+    );
+
+    if (existing) {
+      res.status(409).json({ error: `Presensi untuk ${schedule.subject} hari ini sudah tercatat (${existing.status}).` });
+      return;
+    }
+
+    const methodLabel = qrCheck.method === 'qr' ? 'Scan QR Guru' : 'Sandi / Kode Acak Guru';
+    const record = {
+      id: makeId('att'),
+      nis: student.nis,
+      scheduleId: schedule.id,
+      date: todayYmd,
+      status: 'Hadir' as AttendanceStatus,
+      recordedBy: req.authUser!.userId,
+      recordedAt: new Date().toISOString(),
+      distanceMeters: radiusCheck.distanceMeters,
+      latitude: lat,
+      longitude: lon,
+      verificationMethod: qrCheck.method,
+      note: `${methodLabel} · radius ${radiusCheck.distanceMeters} m`,
+    };
+    db.attendances.push(record);
+    await saveDbAsync(db);
+
+    res.json({
+      record,
+      method: qrCheck.method,
+      distanceMeters: radiusCheck.distanceMeters,
+      withinRadius: radiusCheck.withinRadius,
+    });
+  }));
+
+  // Student submit Izin Keluar (or general leave)
+  app.post('/api/student/leaves', requireAuth('siswa'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { category, date, durationDays, reason, exitTime, attachmentName, attachmentBase64 } = req.body as {
+      category?: 'Sakit' | 'Keperluan' | 'Izin Keluar';
+      date?: string;
+      durationDays?: number;
+      reason?: string;
+      exitTime?: string;
+      attachmentName?: string;
+      attachmentBase64?: string;
+    };
+
+    const db = getDb();
+    const student = db.students.find((s) => s.userId === req.authUser!.userId);
+    const stuUser = db.users.find((u) => u.id === req.authUser!.userId);
+    if (!student || !stuUser) {
+      res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
+      return;
+    }
+
+    const chosenCategory = category ?? 'Izin Keluar';
+    const days = Number(durationDays ?? 1);
+    const hasAttachment = Boolean(attachmentName && attachmentBase64);
+
+    const validation = validateLeaveSubmission({
+      category: chosenCategory,
+      durationDays: days,
+      reason: reason ?? '',
+      hasAttachment,
+    });
+    if (!validation.valid) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    let storedFileName: string | undefined;
+    let safeDisplayName: string | undefined;
+    if (attachmentName && attachmentBase64) {
+      try {
+        const saved = await saveSafeUploadFileAsync(attachmentName, attachmentBase64);
+        storedFileName = saved.storedFileName;
+        safeDisplayName = saved.safeDisplayName;
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menyimpan lampiran.' });
+        return;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const leave = {
+      id: makeId('iz'),
+      nis: student.nis,
+      category: chosenCategory,
+      date: date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : getSchoolTodayYmd(),
+      durationDays: days,
+      reason: reason!.trim(),
+      attachmentName: safeDisplayName,
+      attachmentPath: storedFileName,
+      status: 'Menunggu' as const,
+      exitTime: chosenCategory === 'Izin Keluar' ? (exitTime || new Date().toTimeString().slice(0, 5)) : undefined,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    db.leaves.push(leave);
+
+    const cls = db.classes.find((c) => c.id === student.classId);
+    const targetTeacher = db.teachers.find((t) =>
+      chosenCategory === 'Izin Keluar' ? t.isPicketOrBk : t.id === cls?.homeroomTeacherId,
+    );
+    if (targetTeacher) {
+      db.notifications.push({
+        id: makeId('notif'),
+        recipientUserId: targetTeacher.userId,
+        title: `Pengajuan ${chosenCategory} Baru`,
+        message: `${stuUser.name} (${cls?.name ?? '-'}) mengajukan ${chosenCategory}: ${leave.reason}`,
+        type: 'izin',
+        read: false,
+        createdAt: nowIso,
+      });
+    }
+
+    await saveDbAsync(db);
+    res.json({ leave });
+  }));
+
+  // Student submit Pre-test or Upload Tugas
+  app.post('/api/student/tasks/:taskId/submit', requireAuth('siswa'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const student = db.students.find((s) => s.userId === req.authUser!.userId);
+    const stuUser = db.users.find((u) => u.id === req.authUser!.userId);
+    if (!student || !stuUser) {
+      res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
+      return;
+    }
+
+    const task = db.tasks.find(
+      (t) => t.id === req.params.taskId && (t.classId === 'ALL' || t.classId === student.classId),
+    );
+    if (!task) {
+      res.status(404).json({ error: 'Tugas atau Pre-test tidak ditemukan untuk kelas Anda.' });
+      return;
+    }
+
+    const cls = db.classes.find((c) => c.id === student.classId);
+    const nowIso = new Date().toISOString();
+    const late = isAssignmentLate(task.deadline, nowIso);
+
+    if (task.type === 'pretest') {
+      const { answers, violationCount, violationLog, elapsedSeconds } = req.body as {
+        answers?: number[];
+        violationCount?: number;
+        violationLog?: string[];
+        elapsedSeconds?: number;
+      };
+      if (!Array.isArray(answers) || answers.length !== (task.questions?.length ?? 0)) {
+        res.status(400).json({ error: 'Semua soal Pre-test wajib dijawab.' });
+        return;
+      }
+      const graded = gradePretest(task.questions ?? [], answers);
+      const safeViolations = Math.max(0, Math.round(Number(violationCount ?? 0)));
+      const safeViolationLog = Array.isArray(violationLog)
+        ? violationLog.slice(0, 30).map((item) => String(item).slice(0, 140))
+        : [];
+      const safeElapsed = Number.isFinite(Number(elapsedSeconds))
+        ? Math.max(0, Math.round(Number(elapsedSeconds)))
+        : undefined;
+
+      const existingIdx = db.submissions.findIndex((s) => s.taskId === task.id && s.nis === student.nis);
+      const sub: TaskSubmission = {
+        id: existingIdx >= 0 ? db.submissions[existingIdx]!.id : makeId('sub'),
+        taskId: task.id,
+        nis: student.nis,
+        studentName: stuUser.name,
+        className: cls?.name ?? '-',
+        answers,
+        score: graded.score,
+        totalQuestions: graded.totalQuestions,
+        violationCount: safeViolations,
+        violationLog: safeViolationLog,
+        elapsedSeconds: safeElapsed,
+        status: 'Dinilai',
+        submittedAt: nowIso,
+      };
+      if (existingIdx >= 0) db.submissions[existingIdx] = sub;
+      else db.submissions.push(sub);
+
+      if (safeViolations > 0) {
+        db.notifications.push({
+          id: makeId('notif'),
+          recipientUserId: task.createdByUserId,
+          title: `Peringatan Pengawas Pre-test (${safeViolations}x Keluar Aplikasi)`,
+          message: `${stuUser.name} (${cls?.name ?? '-'}) terdeteksi meninggalkan tab/aplikasi sebanyak ${safeViolations} kali saat mengerjakan "${task.title}".`,
+          type: 'tugas',
+          read: false,
+          createdAt: nowIso,
+        });
+      }
+
+      await saveDbAsync(db);
+      res.json({ submission: sub, graded });
+      return;
+    }
+
+    // Tugas upload
+    const { fileName, fileBase64, note } = req.body as {
+      fileName?: string;
+      fileBase64?: string;
+      note?: string;
+    };
+    if ((!fileName || !fileBase64) && (!note || !note.trim())) {
+      res.status(400).json({ error: 'Unggah berkas tugas atau isi catatan jawaban terlebih dahulu.' });
+      return;
+    }
+
+    let storedFileName: string | undefined;
+    let safeDisplayName: string | undefined;
+    if (fileName && fileBase64) {
+      try {
+        const saved = await saveSafeUploadFileAsync(fileName, fileBase64);
+        storedFileName = saved.storedFileName;
+        safeDisplayName = saved.safeDisplayName;
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal mengunggah berkas tugas.' });
+        return;
+      }
+    }
+
+    const existingIdx = db.submissions.findIndex((s) => s.taskId === task.id && s.nis === student.nis);
+    const sub: TaskSubmission = {
+      id: existingIdx >= 0 ? db.submissions[existingIdx]!.id : makeId('sub'),
+      taskId: task.id,
+      nis: student.nis,
+      studentName: stuUser.name,
+      className: cls?.name ?? '-',
+      fileName: safeDisplayName,
+      filePath: storedFileName,
+      note: note?.trim(),
+      status: late ? 'Terlambat' : 'Terkumpul',
+      submittedAt: nowIso,
+    };
+
+    if (existingIdx >= 0) db.submissions[existingIdx] = sub;
+    else db.submissions.push(sub);
+
+    db.notifications.push({
+      id: makeId('notif'),
+      recipientUserId: task.createdByUserId,
+      title: 'Pengumpulan Tugas Baru',
+      message: `${stuUser.name} (${cls?.name ?? '-'}) mengunggah tugas "${task.title}".`,
+      type: 'tugas',
+      read: false,
+      createdAt: nowIso,
+    });
+
+    await saveDbAsync(db);
+    res.json({ submission: sub });
+  }));
+
+  // ---------------- ORANG TUA / WALI ENDPOINTS ----------------
+  app.get('/api/parent/dashboard', requireAuth('orang_tua'), (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const parent = db.parents.find((p) => p.userId === req.authUser!.userId);
+    if (!parent) {
+      res.status(404).json({ error: 'Data orang tua tidak ditemukan.' });
+      return;
+    }
+
+    const children = parent.childNisList.map((nis) => {
+      const stu = db.students.find((s) => s.nis === nis);
+      const stuUser = stu ? db.users.find((u) => u.id === stu.userId) : undefined;
+      const cls = stu ? db.classes.find((c) => c.id === stu.classId) : undefined;
+      const summary = computeStudentAttendanceSummary(db.attendances, nis);
+      const attendances = db.attendances
+        .filter((a) => a.nis === nis)
+        .sort((a, b) => b.date.localeCompare(a.date));
+      const leaves = db.leaves
+        .filter((l) => l.nis === nis)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      return {
+        nis,
+        name: stuUser?.name ?? nis,
+        className: cls?.name ?? '-',
+        summary,
+        attendances,
+        leaves,
+      };
+    });
+
+    const notifications = db.notifications
+      .filter((n) => n.recipientUserId === req.authUser!.userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    res.json({ parent, children, notifications, settings: db.settings });
+  });
+
+  app.post('/api/parent/leaves', requireAuth('orang_tua'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { nis, category, date, durationDays, reason, attachmentName, attachmentBase64 } = req.body as {
+      nis?: string;
+      category?: 'Sakit' | 'Keperluan';
+      date?: string;
+      durationDays?: number;
+      reason?: string;
+      attachmentName?: string;
+      attachmentBase64?: string;
+    };
+
+    const db = getDb();
+    const parent = db.parents.find((p) => p.userId === req.authUser!.userId);
+    if (!parent || !nis || !parent.childNisList.includes(nis)) {
+      res.status(403).json({ error: 'Anda hanya dapat mengajukan izin untuk anak yang terhubung dengan akun Anda.' });
+      return;
+    }
+
+    const chosenCategory: 'Sakit' | 'Keperluan' = category === 'Sakit' ? 'Sakit' : 'Keperluan';
+    const days = Number(durationDays ?? 1);
+    const hasAttachment = Boolean(attachmentName && attachmentBase64);
+
+    const validation = validateLeaveSubmission({
+      category: chosenCategory,
+      durationDays: days,
+      reason: reason ?? '',
+      hasAttachment,
+    });
+    if (!validation.valid) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    let storedFileName: string | undefined;
+    let safeDisplayName: string | undefined;
+    if (attachmentName && attachmentBase64) {
+      try {
+        const saved = await saveSafeUploadFileAsync(attachmentName, attachmentBase64);
+        storedFileName = saved.storedFileName;
+        safeDisplayName = saved.safeDisplayName;
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menyimpan lampiran.' });
+        return;
+      }
+    }
+
+    const stu = db.students.find((s) => s.nis === nis);
+    const stuUser = stu ? db.users.find((u) => u.id === stu.userId) : undefined;
+    const cls = stu ? db.classes.find((c) => c.id === stu.classId) : undefined;
+    const nowIso = new Date().toISOString();
+
+    const leave = {
+      id: makeId('iz'),
+      nis,
+      category: chosenCategory,
+      date: date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : getSchoolTodayYmd(),
+      durationDays: days,
+      reason: reason!.trim(),
+      attachmentName: safeDisplayName,
+      attachmentPath: storedFileName,
+      status: 'Menunggu' as const,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    db.leaves.push(leave);
+
+    const homeroom = db.teachers.find((t) => t.id === cls?.homeroomTeacherId);
+    if (homeroom) {
+      db.notifications.push({
+        id: makeId('notif'),
+        recipientUserId: homeroom.userId,
+        title: `Pengajuan Izin ${chosenCategory} dari Orang Tua`,
+        message: `Wali dari ${stuUser?.name ?? nis} (${cls?.name ?? '-'}) mengajukan izin ${chosenCategory} (${days} hari).`,
+        type: 'izin',
+        read: false,
+        createdAt: nowIso,
+      });
+    }
+
+    await saveDbAsync(db);
+    res.json({ leave });
+  }));
+
+  // ---------------- GURU (MAPEL, WALI KELAS, PIKET & BK) ENDPOINTS ----------------
+  app.get('/api/teacher/dashboard', requireAuth('guru'), (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const teacher = db.teachers.find((t) => t.userId === req.authUser!.userId);
+    if (!teacher) {
+      res.status(404).json({ error: 'Data guru tidak ditemukan.' });
+      return;
+    }
+
+    const schedules = db.schedules
+      .filter((sc) => sc.teacherId === teacher.id)
+      .map((sc) => {
+        const cls = db.classes.find((c) => c.id === sc.classId);
+        return { ...sc, className: cls?.name ?? '-' };
+      });
+
+    const homeroomClasses = db.classes.filter((c) => c.homeroomTeacherId === teacher.id);
+    const classes = db.classes.map((c) => ({
+      ...c,
+      studentCount: db.students.filter((s) => s.classId === c.id).length,
+    }));
+
+    const students = db.students.map((s) => {
+      const u = db.users.find((usr) => usr.id === s.userId);
+      const cls = db.classes.find((c) => c.id === s.classId);
+      return {
+        nis: s.nis,
+        name: u?.name ?? s.nis,
+        classId: s.classId,
+        className: cls?.name ?? '-',
+      };
+    });
+
+    const leaves = db.leaves
+      .map((l) => {
+        const stu = db.students.find((s) => s.nis === l.nis);
+        const u = stu ? db.users.find((usr) => usr.id === stu.userId) : undefined;
+        const cls = stu ? db.classes.find((c) => c.id === stu.classId) : undefined;
+        return {
+          ...l,
+          studentName: u?.name ?? l.nis,
+          classId: stu?.classId ?? '',
+          className: cls?.name ?? '-',
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const currentMonth = getSchoolTodayYmd().slice(0, 7);
+    const recaps = db.classes.map((c) => ({
+      classId: c.id,
+      className: c.name,
+      rows: computeClassRecap(db.students, db.users, db.attendances, c.id, currentMonth),
+    }));
+
+    const counselings = db.counselings
+      .map((cn) => {
+        const stu = db.students.find((s) => s.nis === cn.nis);
+        const u = stu ? db.users.find((usr) => usr.id === stu.userId) : undefined;
+        const cls = stu ? db.classes.find((c) => c.id === stu.classId) : undefined;
+        return {
+          ...cn,
+          studentName: u?.name ?? cn.nis,
+          className: cls?.name ?? '-',
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const notifications = db.notifications
+      .filter((n) => n.recipientUserId === req.authUser!.userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const tasks = db.tasks
+      .map((t) => ({
+        ...t,
+        submissions: db.submissions.filter((sub) => sub.taskId === t.id),
+      }))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const announcements = [...(db.announcements ?? [])].sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt),
+    );
+
+    res.json({
+      teacher,
+      settings: db.settings,
+      schedules,
+      homeroomClasses,
+      classes,
+      students,
+      attendances: db.attendances,
+      leaves,
+      recaps,
+      counselings,
+      notifications,
+      announcements,
+      tasks,
+    });
+  });
+
+  // Guru / Admin: Create announcement visible to students
+  app.post('/api/teacher/announcements', requireAuth('guru', 'admin'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { title, content, category, classId } = req.body as {
+      title?: string;
+      content?: string;
+      category?: AnnouncementCategory;
+      classId?: string;
+    };
+
+    if (!title?.trim() || !content?.trim()) {
+      res.status(400).json({ error: 'Judul dan isi informasi pengumuman wajib diisi.' });
+      return;
+    }
+
+    const validCategory: AnnouncementCategory = ['Umum', 'Penting', 'Jadwal', 'Ujian'].includes(
+      String(category),
+    )
+      ? (category as AnnouncementCategory)
+      : 'Umum';
+
+    const db = getDb();
+    const author = db.users.find((u) => u.id === req.authUser!.userId);
+    const nowIso = new Date().toISOString();
+    const targetClassId = classId && classId !== 'ALL' ? classId : 'ALL';
+
+    const item: AnnouncementItem = {
+      id: makeId('ann'),
+      title: title.trim(),
+      content: content.trim(),
+      category: validCategory,
+      classId: targetClassId,
+      authorUserId: req.authUser!.userId,
+      authorName: author?.name ?? 'Guru',
+      createdAt: nowIso,
+    };
+
+    db.announcements = db.announcements ?? [];
+    db.announcements.push(item);
+
+    const targetStudents = db.students.filter((s) => targetClassId === 'ALL' || s.classId === targetClassId);
+    for (const stu of targetStudents) {
+      db.notifications.push({
+        id: makeId('notif'),
+        recipientUserId: stu.userId,
+        title: `Informasi Guru (${validCategory}): ${item.title}`,
+        message: item.content.slice(0, 140),
+        type: 'presensi',
+        read: false,
+        createdAt: nowIso,
+      });
+    }
+
+    await saveDbAsync(db);
+    res.json({ announcement: item });
+  }));
+
+  app.delete('/api/teacher/announcements/:id', requireAuth('guru', 'admin'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const idx = (db.announcements ?? []).findIndex((a) => a.id === req.params.id);
+    if (idx < 0) {
+      res.status(404).json({ error: 'Informasi tidak ditemukan.' });
+      return;
+    }
+    const existing = db.announcements[idx]!;
+    if (req.authUser!.role !== 'admin' && existing.authorUserId !== req.authUser!.userId) {
+      res.status(403).json({ error: 'Anda hanya dapat menghapus informasi yang Anda buat.' });
+      return;
+    }
+    db.announcements.splice(idx, 1);
+    await saveDbAsync(db);
+    res.json({ ok: true });
+  }));
+
+  // Guru: Start, get, or auto-rotate 30-second QR & random Sandi session for a schedule
+  app.post('/api/teacher/qr-session', requireAuth('guru'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { scheduleId, forceRotate } = req.body as {
+      scheduleId?: string;
+      forceRotate?: boolean;
+    };
+
+    const db = getDb();
+    const teacher = db.teachers.find((t) => t.userId === req.authUser!.userId);
+    if (!teacher) {
+      res.status(404).json({ error: 'Data guru tidak ditemukan.' });
+      return;
+    }
+
+    const schedule = db.schedules.find((sc) => sc.id === scheduleId && sc.teacherId === teacher.id);
+    if (!schedule) {
+      res.status(403).json({ error: 'Guru hanya dapat membuka sesi QR pada jadwal mengajarnya sendiri.' });
+      return;
+    }
+
+    const todayYmd = getSchoolTodayYmd();
+    const nowMs = Date.now();
+    const key = makeQrSessionKey(schedule.id, todayYmd);
+    let session = await getQrSessionAsync(key);
+
+    if (!session || forceRotate || nowMs >= session.expiresAt) {
+      session = await createFreshQrSession(schedule.id, todayYmd, nowMs);
+    }
+
+    const presentCount = db.attendances.filter(
+      (a) => a.scheduleId === schedule.id && a.date === todayYmd && a.status === 'Hadir',
+    ).length;
+    const totalStudents = db.students.filter((s) => s.classId === schedule.classId).length;
+
+    res.json({
+      session,
+      serverNow: nowMs,
+      presentCount,
+      totalStudents,
+    });
+  }));
+
+  // Guru: Close active QR session for a schedule
+  app.delete('/api/teacher/qr-session/:scheduleId', requireAuth('guru'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const teacher = db.teachers.find((t) => t.userId === req.authUser!.userId);
+    if (!teacher) {
+      res.status(404).json({ error: 'Data guru tidak ditemukan.' });
+      return;
+    }
+
+    const schedule = db.schedules.find(
+      (sc) => sc.id === req.params.scheduleId && sc.teacherId === teacher.id,
+    );
+    if (!schedule) {
+      res.status(403).json({ error: 'Jadwal mengajar tidak ditemukan.' });
+      return;
+    }
+
+    const todayYmd = getSchoolTodayYmd();
+    await deleteQrSessionAsync(makeQrSessionKey(schedule.id, todayYmd));
+    res.json({ ok: true });
+  }));
+
+  // Guru records or corrects attendance for a class session (same-day <= 23:59 rule)
+  app.post('/api/teacher/attendance/batch', requireAuth('guru'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { scheduleId, date, entries } = req.body as {
+      scheduleId?: string;
+      date?: string;
+      entries?: Array<{ nis: string; status: AttendanceStatus; note?: string }>;
+    };
+
+    const db = getDb();
+    const teacher = db.teachers.find((t) => t.userId === req.authUser!.userId);
+    const teacherUser = db.users.find((u) => u.id === req.authUser!.userId);
+    if (!teacher || !teacherUser) {
+      res.status(404).json({ error: 'Data guru tidak ditemukan.' });
+      return;
+    }
+
+    const schedule = db.schedules.find((sc) => sc.id === scheduleId && sc.teacherId === teacher.id);
+    if (!schedule) {
+      res.status(403).json({ error: 'Guru hanya dapat mengisi presensi pada jadwal mengajarnya sendiri.' });
+      return;
+    }
+
+    const schoolToday = getSchoolTodayYmd();
+    const targetDate = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : schoolToday;
+    if (targetDate !== schoolToday && !canTeacherEditAttendance(targetDate, new Date())) {
+      res.status(403).json({ error: 'Koreksi presensi oleh guru hanya diperbolehkan pada hari yang sama hingga pukul 23:59.' });
+      return;
+    }
+
+    if (!Array.isArray(entries) || entries.length === 0) {
+      res.status(400).json({ error: 'Daftar status kehadiran siswa wajib dikirim.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const monthPrefix = targetDate.slice(0, 7);
+
+    for (const entry of entries) {
+      if (!['Hadir', 'Izin', 'Sakit', 'Alpa'].includes(entry.status)) continue;
+      const student = db.students.find((s) => s.nis === entry.nis && s.classId === schedule.classId);
+      if (!student) continue;
+
+      const existingIdx = db.attendances.findIndex(
+        (a) => a.nis === entry.nis && a.scheduleId === schedule.id && a.date === targetDate,
+      );
+
+      const previousStatus = existingIdx >= 0 ? db.attendances[existingIdx]!.status : null;
+      const rec = {
+        id: existingIdx >= 0 ? db.attendances[existingIdx]!.id : makeId('att'),
+        nis: entry.nis,
+        scheduleId: schedule.id,
+        date: targetDate,
+        status: entry.status,
+        recordedBy: teacherUser.id,
+        recordedAt: nowIso,
+        note: entry.note,
+      };
+
+      if (existingIdx >= 0) db.attendances[existingIdx] = rec;
+      else db.attendances.push(rec);
+
+      if (entry.status === 'Alpa' && previousStatus !== 'Alpa') {
+        const stuUser = db.users.find((u) => u.id === student.userId);
+        if (student.parentId) {
+          const parent = db.parents.find((p) => p.id === student.parentId);
+          if (parent) {
+            db.notifications.push({
+              id: makeId('notif'),
+              recipientUserId: parent.userId,
+              title: 'Pemberitahuan Ketidakhadiran (Alpa)',
+              message: `${stuUser?.name ?? student.nis} tercatat Alpa pada mata pelajaran ${schedule.subject} tanggal ${targetDate}.`,
+              type: 'alpa',
+              read: false,
+              createdAt: nowIso,
+            });
+          }
+        }
+        if (countMonthlyAlpa(db.attendances, student.nis, monthPrefix) >= 3) {
+          const bkTeachers = db.teachers.filter((t) => t.isPicketOrBk);
+          for (const bk of bkTeachers) {
+            db.notifications.push({
+              id: makeId('notif'),
+              recipientUserId: bk.userId,
+              title: 'Peringatan Pembinaan BK (>= 3 Alpa)',
+              message: `${stuUser?.name ?? student.nis} telah mencapai 3 catatan Alpa pada bulan ${monthPrefix}.`,
+              type: 'bk',
+              read: false,
+              createdAt: nowIso,
+            });
+          }
+        }
+      }
+    }
+
+    await saveDbAsync(db);
+    res.json({ ok: true, date: targetDate });
+  }));
+
+  // Guru (Wali Kelas / Guru Piket) approves/rejects leave or logs return time
+  app.post('/api/teacher/leaves/:id/decision', requireAuth('guru'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { status, decisionReason, returnTime } = req.body as {
+      status?: 'Disetujui' | 'Ditolak';
+      decisionReason?: string;
+      returnTime?: string;
+    };
+
+    const db = getDb();
+    const teacher = db.teachers.find((t) => t.userId === req.authUser!.userId);
+    const teacherUser = db.users.find((u) => u.id === req.authUser!.userId);
+    if (!teacher || !teacherUser) {
+      res.status(404).json({ error: 'Data guru tidak ditemukan.' });
+      return;
+    }
+
+    const leave = db.leaves.find((l) => l.id === req.params.id);
+    if (!leave) {
+      res.status(404).json({ error: 'Pengajuan izin tidak ditemukan.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+
+    if (returnTime && leave.category === 'Izin Keluar') {
+      leave.returnTime = returnTime;
+      leave.updatedAt = nowIso;
+      await saveDbAsync(db);
+      res.json({ leave });
+      return;
+    }
+
+    if (status !== 'Disetujui' && status !== 'Ditolak') {
+      res.status(400).json({ error: 'Status keputusan harus Disetujui atau Ditolak.' });
+      return;
+    }
+    if (status === 'Ditolak' && (!decisionReason || !decisionReason.trim())) {
+      res.status(400).json({ error: 'Wajib menyertakan alasan penolakan izin.' });
+      return;
+    }
+
+    leave.status = status;
+    leave.decisionReason = decisionReason?.trim();
+    leave.approverId = teacher.id;
+    leave.approverName = teacherUser.name;
+    leave.updatedAt = nowIso;
+
+    const student = db.students.find((s) => s.nis === leave.nis);
+    if (student) {
+      db.notifications.push({
+        id: makeId('notif'),
+        recipientUserId: student.userId,
+        title: `Keputusan ${leave.category}: ${status}`,
+        message: `${leave.category} tanggal ${leave.date} telah ${status.toLowerCase()} oleh ${teacherUser.name}.${leave.decisionReason ? ` Catatan: ${leave.decisionReason}` : ''}`,
+        type: 'izin',
+        read: false,
+        createdAt: nowIso,
+      });
+      if (student.parentId) {
+        const parent = db.parents.find((p) => p.id === student.parentId);
+        if (parent) {
+          db.notifications.push({
+            id: makeId('notif'),
+            recipientUserId: parent.userId,
+            title: `Keputusan ${leave.category}: ${status}`,
+            message: `Pengajuan ${leave.category} tanggal ${leave.date} telah ${status.toLowerCase()} oleh ${teacherUser.name}.`,
+            type: 'izin',
+            read: false,
+            createdAt: nowIso,
+          });
+        }
+      }
+    }
+
+    await saveDbAsync(db);
+    res.json({ leave });
+  }));
+
+  // Guru BK logs counseling record
+  app.post('/api/teacher/counselings', requireAuth('guru'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { nis, note, followUpAction } = req.body as {
+      nis?: string;
+      note?: string;
+      followUpAction?: string;
+    };
+    const db = getDb();
+    const teacher = db.teachers.find((t) => t.userId === req.authUser!.userId);
+    const teacherUser = db.users.find((u) => u.id === req.authUser!.userId);
+    if (!teacher || !teacherUser) {
+      res.status(404).json({ error: 'Data guru tidak ditemukan.' });
+      return;
+    }
+
+    const student = db.students.find((s) => s.nis === nis);
+    if (!student) {
+      res.status(404).json({ error: 'Siswa tidak ditemukan.' });
+      return;
+    }
+    if (!note || note.trim().length < 5) {
+      res.status(400).json({ error: 'Catatan hasil pembinaan minimal 5 karakter.' });
+      return;
+    }
+
+    const todayYmd = getSchoolTodayYmd();
+    const alpaCount = countMonthlyAlpa(db.attendances, student.nis, todayYmd.slice(0, 7));
+
+    const record = {
+      id: makeId('bk'),
+      nis: student.nis,
+      teacherId: teacher.id,
+      teacherName: teacherUser.name,
+      date: todayYmd,
+      alpaCountAtTime: alpaCount,
+      note: note.trim(),
+      followUpAction: followUpAction?.trim() || 'Pemanggilan siswa & konfirmasi wali murid',
+      createdAt: new Date().toISOString(),
+    };
+    db.counselings.push(record);
+    await saveDbAsync(db);
+    res.json({ counseling: record });
+  }));
+
+  // Teacher grades assignment submission
+  app.post('/api/teacher/submissions/:id/grade', requireAuth('guru', 'admin'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { score, teacherFeedback } = req.body as { score?: number; teacherFeedback?: string };
+    const db = getDb();
+    const sub = db.submissions.find((s) => s.id === req.params.id);
+    if (!sub) {
+      res.status(404).json({ error: 'Pengumpulan tugas tidak ditemukan.' });
+      return;
+    }
+    const numericScore = Number(score);
+    if (!Number.isFinite(numericScore) || numericScore < 0 || numericScore > 100) {
+      res.status(400).json({ error: 'Nilai harus berupa angka antara 0 sampai 100.' });
+      return;
+    }
+    sub.score = Math.round(numericScore);
+    sub.teacherFeedback = teacherFeedback?.trim();
+    sub.status = 'Dinilai';
+    await saveDbAsync(db);
+    res.json({ submission: sub });
+  }));
+
+  // ---------------- ADMIN & SHARED TASK CREATION ENDPOINTS ----------------
+  app.get('/api/admin/dashboard', requireAuth('admin'), (_req, res) => {
+    const db = getDb();
+    const currentMonth = getSchoolTodayYmd().slice(0, 7);
+
+    const users = db.users.map((u) => toPublicUser(db, u));
+    const students = db.students.map((s) => {
+      const u = db.users.find((usr) => usr.id === s.userId);
+      const cls = db.classes.find((c) => c.id === s.classId);
+      const parent = s.parentId ? db.parents.find((p) => p.id === s.parentId) : undefined;
+      const parentUser = parent ? db.users.find((usr) => usr.id === parent.userId) : undefined;
+      return {
+        ...s,
+        name: u?.name ?? s.nis,
+        className: cls?.name ?? '-',
+        parentName: parentUser?.name ?? '-',
+      };
+    });
+
+    const teachers = db.teachers.map((t) => {
+      const u = db.users.find((usr) => usr.id === t.userId);
+      return { ...t, name: u?.name ?? t.nip, subRole: u?.subRole ?? 'Guru' };
+    });
+
+    const recaps = db.classes.map((c) => ({
+      classId: c.id,
+      className: c.name,
+      rows: computeClassRecap(db.students, db.users, db.attendances, c.id, currentMonth),
+    }));
+
+    const tasks = db.tasks
+      .map((t) => ({
+        ...t,
+        submissions: db.submissions.filter((sub) => sub.taskId === t.id),
+      }))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const attendances = db.attendances
+      .map((a) => {
+        const stu = db.students.find((s) => s.nis === a.nis);
+        const u = stu ? db.users.find((usr) => usr.id === stu.userId) : undefined;
+        const cls = stu ? db.classes.find((c) => c.id === stu.classId) : undefined;
+        const sch = db.schedules.find((sc) => sc.id === a.scheduleId);
+        return {
+          ...a,
+          studentName: u?.name ?? a.nis,
+          className: cls?.name ?? '-',
+          subject: sch?.subject ?? '-',
+        };
+      })
+      .sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
+
+    res.json({
+      settings: db.settings,
+      users,
+      classes: db.classes,
+      students,
+      teachers,
+      parents: db.parents,
+      schedules: db.schedules,
+      attendances,
+      leaves: db.leaves,
+      recaps,
+      announcements: [...(db.announcements ?? [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      tasks,
+    });
+  });
+
+  // Admin: create Teacher (Guru / Wali Kelas / Piket & BK)
+  app.post('/api/admin/teachers', requireAuth('admin'), asyncHandler(async (req, res) => {
+    const { nip, name, password, subRole, isHomeroom, isPicketOrBk } = req.body as {
+      nip?: string;
+      name?: string;
+      password?: string;
+      subRole?: string;
+      isHomeroom?: boolean;
+      isPicketOrBk?: boolean;
+    };
+
+    if (!nip?.trim() || !name?.trim()) {
+      res.status(400).json({ error: 'NIP / ID Guru dan nama lengkap wajib diisi.' });
+      return;
+    }
+    if (!password || password.trim().length < 6) {
+      res.status(400).json({ error: 'Kata sandi guru wajib diisi (minimal 6 karakter).' });
+      return;
+    }
+
+    const cleanNip = nip.trim();
+    const db = getDb();
+
+    if (
+      db.teachers.some((t) => t.nip.toLowerCase() === cleanNip.toLowerCase()) ||
+      db.users.some((u) => u.username.toLowerCase() === cleanNip.toLowerCase() || u.nisnOrNip.toLowerCase() === cleanNip.toLowerCase())
+    ) {
+      res.status(409).json({ error: `NIP / ID Guru ${cleanNip} sudah terdaftar.` });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const userId = makeId('u-guru');
+    const teacherId = makeId('g');
+    const homeroomFlag = Boolean(isHomeroom);
+    const picketFlag = Boolean(isPicketOrBk);
+    const computedSubRole =
+      subRole?.trim() ||
+      [
+        'Guru Mapel',
+        homeroomFlag ? 'Wali Kelas' : null,
+        picketFlag ? 'Guru Piket & BK' : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+    db.users.push({
+      id: userId,
+      username: cleanNip,
+      nisnOrNip: cleanNip,
+      name: name.trim(),
+      role: 'guru',
+      subRole: computedSubRole,
+      passwordHash: hashPassword(password.trim()),
+      active: true,
+      createdAt: nowIso,
+    });
+
+    const teacher = {
+      id: teacherId,
+      userId,
+      nip: cleanNip,
+      isHomeroom: homeroomFlag,
+      isPicketOrBk: picketFlag,
+    };
+    db.teachers.push(teacher);
+    await saveDbAsync(db);
+
+    res.json({ ok: true, teacher: { ...teacher, name: name.trim(), subRole: computedSubRole } });
+  }));
+
+  // Admin: create Student (reject duplicate NIS/NISN per UC01, require explicit strong passwords)
+  app.post('/api/admin/students', requireAuth('admin'), asyncHandler(async (req, res) => {
+    const { nis, name, classId, password, parentName, parentUsername, parentPassword, parentPhone } = req.body as {
+      nis?: string;
+      name?: string;
+      classId?: string;
+      password?: string;
+      parentName?: string;
+      parentUsername?: string;
+      parentPassword?: string;
+      parentPhone?: string;
+    };
+
+    if (!nis || !nis.trim() || !name || !name.trim() || !classId) {
+      res.status(400).json({ error: 'NISN, nama lengkap siswa, dan kelas wajib diisi.' });
+      return;
+    }
+    if (!password || password.trim().length < 6) {
+      res.status(400).json({ error: 'Kata sandi siswa wajib diisi (minimal 6 karakter).' });
+      return;
+    }
+
+    const cleanNis = nis.trim();
+    const db = getDb();
+
+    if (
+      db.students.some((s) => s.nis.toLowerCase() === cleanNis.toLowerCase()) ||
+      db.users.some((u) => u.username.toLowerCase() === cleanNis.toLowerCase() || u.nisnOrNip.toLowerCase() === cleanNis.toLowerCase())
+    ) {
+      res.status(409).json({ error: `NIS/NISN ${cleanNis} sudah terdaftar. Sistem menolak NIS ganda.` });
+      return;
+    }
+
+    const cls = db.classes.find((c) => c.id === classId);
+    if (!cls) {
+      res.status(400).json({ error: 'Kelas yang dipilih tidak valid.' });
+      return;
+    }
+
+    let parentId: string | undefined;
+    const hasParentInput = Boolean(parentName?.trim() || parentUsername?.trim());
+    if (hasParentInput) {
+      if (!parentName?.trim() || !parentUsername?.trim()) {
+        res.status(400).json({ error: 'Nama orang tua dan ID login orang tua wajib diisi lengkap.' });
+        return;
+      }
+      const cleanParentUser = parentUsername.trim().toLowerCase();
+      const existingParentUser = db.users.find((u) => u.username.toLowerCase() === cleanParentUser);
+      if (existingParentUser) {
+        if (existingParentUser.role !== 'orang_tua') {
+          res.status(409).json({ error: `ID login ${cleanParentUser} sudah digunakan oleh peran lain.` });
+          return;
+        }
+        const existingParent = db.parents.find((p) => p.userId === existingParentUser.id);
+        if (existingParent) {
+          existingParent.childNisList.push(cleanNis);
+          parentId = existingParent.id;
+        }
+      } else {
+        if (!parentPassword || parentPassword.trim().length < 6) {
+          res.status(400).json({ error: 'Kata sandi akun orang tua baru wajib diisi (minimal 6 karakter).' });
+          return;
+        }
+        const nowIsoParent = new Date().toISOString();
+        const pUserId = makeId('u-ortu');
+        parentId = makeId('p');
+        db.users.push({
+          id: pUserId,
+          username: cleanParentUser,
+          nisnOrNip: cleanParentUser,
+          name: parentName.trim(),
+          role: 'orang_tua',
+          subRole: `Orang Tua / Wali ${name.trim()}`,
+          passwordHash: hashPassword(parentPassword.trim()),
+          active: true,
+          createdAt: nowIsoParent,
+        });
+        db.parents.push({
+          id: parentId,
+          userId: pUserId,
+          phone: parentPhone?.trim() || '-',
+          childNisList: [cleanNis],
+        });
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const userId = makeId('u-siswa');
+    db.users.push({
+      id: userId,
+      username: cleanNis,
+      nisnOrNip: cleanNis,
+      name: name.trim(),
+      role: 'siswa',
+      passwordHash: hashPassword(password.trim()),
+      active: true,
+      createdAt: nowIso,
+    });
+
+    db.students.push({
+      nis: cleanNis,
+      userId,
+      classId,
+      parentId,
+    });
+
+    await saveDbAsync(db);
+    res.json({ ok: true, nis: cleanNis });
+  }));
+
+  // Admin: create Class
+  app.post('/api/admin/classes', requireAuth('admin'), asyncHandler(async (req, res) => {
+    const { name, homeroomTeacherId } = req.body as { name?: string; homeroomTeacherId?: string };
+    if (!name || !name.trim()) {
+      res.status(400).json({ error: 'Nama kelas wajib diisi.' });
+      return;
+    }
+    const db = getDb();
+    if (homeroomTeacherId && !db.teachers.some((t) => t.id === homeroomTeacherId)) {
+      res.status(400).json({ error: 'Wali kelas yang dipilih tidak ditemukan.' });
+      return;
+    }
+    const cls = {
+      id: makeId('k'),
+      name: name.trim(),
+      homeroomTeacherId: homeroomTeacherId || '',
+    };
+    db.classes.push(cls);
+    await saveDbAsync(db);
+    res.json({ classroom: cls });
+  }));
+
+  // Admin: create Schedule
+  app.post('/api/admin/schedules', requireAuth('admin'), asyncHandler(async (req, res) => {
+    const { classId, teacherId, subject, dayOfWeek, timeSlot, room } = req.body as {
+      classId?: string;
+      teacherId?: string;
+      subject?: string;
+      dayOfWeek?: string;
+      timeSlot?: string;
+      room?: string;
+    };
+    if (!classId || !teacherId || !subject?.trim() || !dayOfWeek || !timeSlot?.trim()) {
+      res.status(400).json({ error: 'Semua data jadwal pelajaran wajib diisi.' });
+      return;
+    }
+    const db = getDb();
+    if (!db.classes.some((c) => c.id === classId)) {
+      res.status(400).json({ error: 'Kelas jadwal tidak ditemukan.' });
+      return;
+    }
+    if (!db.teachers.some((t) => t.id === teacherId)) {
+      res.status(400).json({ error: 'Guru pengampu tidak ditemukan.' });
+      return;
+    }
+    const schedule = {
+      id: makeId('j'),
+      classId,
+      teacherId,
+      subject: subject.trim(),
+      dayOfWeek,
+      timeSlot: timeSlot.trim(),
+      room: room?.trim() || 'Ruang Kelas',
+    };
+    db.schedules.push(schedule);
+    await saveDbAsync(db);
+    res.json({ schedule });
+  }));
+
+  // Admin: update/override an attendance status
+  app.put('/api/admin/attendance/:id', requireAuth('admin'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { status, note, latitude, longitude } = req.body as {
+      status?: AttendanceStatus;
+      note?: string;
+      latitude?: number;
+      longitude?: number;
+    };
+    if (!status || !['Hadir', 'Izin', 'Sakit', 'Alpa'].includes(status)) {
+      res.status(400).json({ error: 'Status kehadiran tidak valid.' });
+      return;
+    }
+
+    const db = getDb();
+    const record = db.attendances.find((a) => a.id === req.params.id);
+    if (!record) {
+      res.status(404).json({ error: 'Riwayat presensi tidak ditemukan.' });
+      return;
+    }
+
+    if (latitude !== undefined && longitude !== undefined) {
+      const lat = Number(latitude);
+      const lon = Number(longitude);
+      if (!isValidCoordinate(lat, lon)) {
+        res.status(400).json({ error: 'Koordinat lokasi tidak valid.' });
+        return;
+      }
+      const radiusCheck = checkSchoolRadius(lat, lon, db.settings);
+      if (db.settings.strictGeofence && !radiusCheck.withinRadius) {
+        res.status(403).json({
+          error: `Perubahan presensi ditolak: jarak lokasi ${radiusCheck.distanceMeters} m berada di luar radius sekolah (${radiusCheck.maxRadiusMeters} m).`,
+        });
+        return;
+      }
+      record.distanceMeters = radiusCheck.distanceMeters;
+      record.latitude = lat;
+      record.longitude = lon;
+    }
+
+    record.status = status;
+    record.editedByAdmin = true;
+    record.note = note?.trim() || `Diperbarui Admin (${new Date().toLocaleTimeString('id-ID')})`;
+    await saveDbAsync(db);
+    res.json({ record });
+  }));
+
+  // Admin: record/create new attendance within school radius
+  app.post('/api/admin/attendance', requireAuth('admin'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { nis, scheduleId, date, status, latitude, longitude, note } = req.body as {
+      nis?: string;
+      scheduleId?: string;
+      date?: string;
+      status?: AttendanceStatus;
+      latitude?: number;
+      longitude?: number;
+      note?: string;
+    };
+
+    const db = getDb();
+    if (!nis || !scheduleId || !status || !['Hadir', 'Izin', 'Sakit', 'Alpa'].includes(status)) {
+      res.status(400).json({ error: 'Siswa, jadwal, dan status presensi wajib dipilih.' });
+      return;
+    }
+
+    let distanceMeters: number | undefined;
+    if (latitude !== undefined && longitude !== undefined) {
+      const lat = Number(latitude);
+      const lon = Number(longitude);
+      if (!isValidCoordinate(lat, lon)) {
+        res.status(400).json({ error: 'Koordinat tidak valid.' });
+        return;
+      }
+      const check = checkSchoolRadius(lat, lon, db.settings);
+      if (db.settings.strictGeofence && !check.withinRadius) {
+        res.status(403).json({
+          error: `Jarak ${check.distanceMeters} m melebihi batas radius sekolah (${check.maxRadiusMeters} m).`,
+        });
+        return;
+      }
+      distanceMeters = check.distanceMeters;
+    }
+
+    const targetDate = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : getSchoolTodayYmd();
+    const existing = db.attendances.find(
+      (a) => a.nis === nis && a.scheduleId === scheduleId && a.date === targetDate,
+    );
+    const nowIso = new Date().toISOString();
+
+    if (existing) {
+      existing.status = status;
+      existing.editedByAdmin = true;
+      existing.distanceMeters = distanceMeters ?? existing.distanceMeters;
+      existing.note = note?.trim() || 'Penyesuaian presensi oleh Admin';
+      await saveDbAsync(db);
+      res.json({ record: existing });
+      return;
+    }
+
+    const record = {
+      id: makeId('att'),
+      nis,
+      scheduleId,
+      date: targetDate,
+      status,
+      recordedBy: req.authUser!.userId,
+      recordedAt: nowIso,
+      distanceMeters,
+      editedByAdmin: true,
+      note: note?.trim() || 'Dicatat Admin',
+    };
+    db.attendances.push(record);
+    await saveDbAsync(db);
+    res.json({ record });
+  }));
+
+  // Guru or Admin: Generate multiple-choice pretest questions from uploaded material file via Gemini
+  app.post('/api/teacher/pretests/generate-from-file', requireAuth('guru', 'admin'), asyncHandler(async (req, res) => {
+    const { fileName, mimeType, fileBase64, questionCount, subject } = req.body as {
+      fileName?: string;
+      mimeType?: string;
+      fileBase64?: string;
+      questionCount?: number;
+      subject?: string;
+    };
+
+    if (!fileName || !fileBase64) {
+      res.status(400).json({ error: 'Pilih file materi terlebih dahulu.' });
+      return;
+    }
+
+    try {
+      const generated = await generatePretestFromMaterial({
+        fileName,
+        mimeType: mimeType || '',
+        fileBase64,
+        questionCount,
+        subject,
+      });
+      res.json(generated);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Gagal membuat soal dari file materi.',
+      });
+    }
+  }));
+
+  // Admin or Guru: Create Pre-test or Kirim Tugas
+  app.post('/api/tasks', requireAuth('admin', 'guru'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { type, title, subject, classId, description, deadline, durationMinutes, sourceMaterialName, questions } =
+      req.body as {
+        type?: 'tugas' | 'pretest';
+        title?: string;
+        subject?: string;
+        classId?: string;
+        description?: string;
+        deadline?: string;
+        durationMinutes?: number;
+        sourceMaterialName?: string;
+        questions?: PretestQuestion[];
+      };
+
+    if (!type || (type !== 'tugas' && type !== 'pretest')) {
+      res.status(400).json({ error: 'Jenis aktivitas harus Tugas atau Pre-test.' });
+      return;
+    }
+    if (!title?.trim() || !subject?.trim() || !classId || !deadline) {
+      res.status(400).json({ error: 'Judul, mata pelajaran, kelas target, dan tenggat waktu wajib diisi.' });
+      return;
+    }
+
+    let validDuration: number | undefined;
+    if (type === 'pretest') {
+      if (!Array.isArray(questions) || questions.length === 0) {
+        res.status(400).json({ error: 'Pre-test wajib memiliki minimal 1 soal pilihan ganda.' });
+        return;
+      }
+      for (const q of questions) {
+        if (!q.prompt?.trim() || !Array.isArray(q.options) || q.options.length < 2) {
+          res.status(400).json({ error: 'Setiap soal Pre-test harus memiliki pertanyaan dan minimal 2 pilihan jawaban.' });
+          return;
+        }
+      }
+      const rawDur = Number(durationMinutes ?? 15);
+      if (!Number.isFinite(rawDur) || rawDur < 1 || rawDur > 180) {
+        res.status(400).json({ error: 'Timer pengerjaan Pre-test harus antara 1 sampai 180 menit.' });
+        return;
+      }
+      validDuration = Math.round(rawDur);
+    }
+
+    const db = getDb();
+    const creator = db.users.find((u) => u.id === req.authUser!.userId);
+    const nowIso = new Date().toISOString();
+
+    const task: LearningTask = {
+      id: makeId(type === 'pretest' ? 'pt' : 'tg'),
+      type,
+      title: title.trim(),
+      subject: subject.trim(),
+      classId,
+      description: description?.trim() || '-',
+      deadline,
+      durationMinutes: validDuration,
+      sourceMaterialName: sourceMaterialName?.trim() || undefined,
+      createdByUserId: req.authUser!.userId,
+      createdByName: creator?.name ?? 'Admin',
+      createdByRole: req.authUser!.role as UserRole,
+      questions: type === 'pretest' ? questions : undefined,
+      createdAt: nowIso,
+    };
+
+    db.tasks.push(task);
+
+    const targetStudents = db.students.filter((s) => classId === 'ALL' || s.classId === classId);
+    for (const stu of targetStudents) {
+      db.notifications.push({
+        id: makeId('notif'),
+        recipientUserId: stu.userId,
+        title: type === 'pretest' ? `Pre-test Baru: ${task.title}` : `Tugas Baru: ${task.title}`,
+        message: `${task.subject}${validDuration ? ` (Timer ${validDuration} menit)` : ''} — Tenggat: ${task.deadline.replace('T', ' ')}`,
+        type: 'tugas',
+        read: false,
+        createdAt: nowIso,
+      });
+    }
+
+    await saveDbAsync(db);
+    res.json({ task });
+  }));
+
+  // Admin: reset non-admin user password
+  app.post('/api/admin/users/:id/reset-password', requireAuth('admin'), asyncHandler(async (req, res) => {
+    const { newPassword } = req.body as { newPassword?: string };
+    if (!newPassword || newPassword.trim().length < 6) {
+      res.status(400).json({ error: 'Kata sandi baru minimal 6 karakter.' });
+      return;
+    }
+    const db = getDb();
+    const user = db.users.find((u) => u.id === req.params.id);
+    if (!user) {
+      res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
+      return;
+    }
+    user.passwordHash = hashPassword(newPassword.trim());
+    await saveDbAsync(db);
+    res.json({ ok: true });
+  }));
+
+  // Fallback 404 for unknown /api routes
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
+  });
+
+  // Error handler for API routes
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('API Error:', err);
+    if (res.headersSent) return;
+    res.status(500).json({ error: 'Terjadi kesalahan internal pada server.' });
+  });
+
+  return app;
+}
