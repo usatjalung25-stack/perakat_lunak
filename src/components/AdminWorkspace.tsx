@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpenCheck,
+  Check,
   Clock,
   Database,
   Download,
@@ -11,12 +12,17 @@ import {
   LayoutDashboard,
   MapPin,
   Palette,
+  Pencil,
   Printer,
   RotateCcw,
+  Trash2,
+  Upload,
   UserPlus,
+  X,
 } from 'lucide-react';
 import {
   apiRequest,
+  downloadAdminBackup,
   downloadAuthenticatedUpload,
   downloadCsv,
   readFileAsBase64,
@@ -53,6 +59,8 @@ interface AdminTeacher {
   nip: string;
   name: string;
   subRole: string;
+  isHomeroom?: boolean;
+  isPicketOrBk?: boolean;
 }
 
 interface AdminAttendanceRow extends AttendanceRecord {
@@ -150,35 +158,75 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   const [adminNewPass, setAdminNewPass] = useState('');
   const [adminConfirmPass, setAdminConfirmPass] = useState('');
 
-  // Recap filter
+  // Recap filter & inline edit/delete states
   const [recapClassId, setRecapClassId] = useState('');
+  const settingsHydratedRef = useRef(false);
 
-  const loadData = useCallback(async () => {
+  const [savingTeacher, setSavingTeacher] = useState(false);
+  const [savingStudent, setSavingStudent] = useState(false);
+  const [savingClass, setSavingClass] = useState(false);
+  const [savingSchedule, setSavingSchedule] = useState(false);
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+
+  const [editingClassId, setEditingClassId] = useState<string | null>(null);
+  const [editClassName, setEditClassName] = useState('');
+  const [editClassHomeroom, setEditClassHomeroom] = useState('');
+
+  const [editingTeacherId, setEditingTeacherId] = useState<string | null>(null);
+  const [editTeacherNip, setEditTeacherNip] = useState('');
+  const [editTeacherName, setEditTeacherName] = useState('');
+  const [editTeacherHomeroom, setEditTeacherHomeroom] = useState(true);
+  const [editTeacherPicket, setEditTeacherPicket] = useState(false);
+
+  const [editingStudentNis, setEditingStudentNis] = useState<string | null>(null);
+  const [editStudentName, setEditStudentName] = useState('');
+  const [editStudentClassId, setEditStudentClassId] = useState('');
+  const [editStudentParentName, setEditStudentParentName] = useState('');
+
+  const loadData = useCallback(async (options?: { syncForms?: boolean }) => {
     try {
       const res = await apiRequest<AdminDashboardData>('/api/admin/dashboard');
       setData(res);
-      setSchoolName(res.settings.schoolName);
-      setAcademicTerm(res.settings.academicTerm);
-      setLatitude(String(res.settings.latitude));
-      setLongitude(String(res.settings.longitude));
-      setRadiusMeters(String(res.settings.radiusMeters));
-      setStrictGeofence(res.settings.strictGeofence);
-      setPortalTitle(res.settings.portalTitle || 'SIAKAD E-Learning');
-      setHeroHeadline(res.settings.heroHeadline || '');
-      setPrimaryColor(res.settings.primaryColor || '#1D4ED8');
-      setSidebarColor(res.settings.sidebarColor || '#0F2A4A');
 
-      if (!attNis && res.students.length > 0) setAttNis(res.students[0]!.nis);
-      if (!attScheduleId && res.schedules.length > 0) setAttScheduleId(res.schedules[0]!.id);
-      if (!newStuClassId && res.classes.length > 0) setNewStuClassId(res.classes[0]!.id);
-      if (!newClassHomeroom && res.teachers.length > 0) setNewClassHomeroom(res.teachers[0]!.id);
-      if (!newSchClassId && res.classes.length > 0) setNewSchClassId(res.classes[0]!.id);
-      if (!newSchTeacherId && res.teachers.length > 0) setNewSchTeacherId(res.teachers[0]!.id);
-      if (!recapClassId && res.recaps.length > 0) setRecapClassId(res.recaps[0]!.classId);
-      if (!resetUserId && res.users.length > 0) {
-        const nonAdmin = res.users.find((u) => u.role !== 'admin');
-        if (nonAdmin) setResetUserId(nonAdmin.id);
+      if (!settingsHydratedRef.current || options?.syncForms) {
+        setSchoolName(res.settings.schoolName);
+        setAcademicTerm(res.settings.academicTerm);
+        setLatitude(String(res.settings.latitude));
+        setLongitude(String(res.settings.longitude));
+        setRadiusMeters(String(res.settings.radiusMeters));
+        setStrictGeofence(res.settings.strictGeofence);
+        setPortalTitle(res.settings.portalTitle || 'SIAKAD E-Learning');
+        setHeroHeadline(res.settings.heroHeadline || '');
+        setPrimaryColor(res.settings.primaryColor || '#1D4ED8');
+        setSidebarColor(res.settings.sidebarColor || '#0F2A4A');
+        settingsHydratedRef.current = true;
       }
+
+      setAttNis((prev) =>
+        prev && res.students.some((s) => s.nis === prev) ? prev : (res.students[0]?.nis ?? ''),
+      );
+      setAttScheduleId((prev) =>
+        prev && res.schedules.some((sc) => sc.id === prev) ? prev : (res.schedules[0]?.id ?? ''),
+      );
+      setNewStuClassId((prev) =>
+        prev && res.classes.some((c) => c.id === prev) ? prev : (res.classes[0]?.id ?? ''),
+      );
+      setNewClassHomeroom((prev) =>
+        prev && res.teachers.some((t) => t.id === prev) ? prev : '',
+      );
+      setNewSchClassId((prev) =>
+        prev && res.classes.some((c) => c.id === prev) ? prev : (res.classes[0]?.id ?? ''),
+      );
+      setNewSchTeacherId((prev) =>
+        prev && res.teachers.some((t) => t.id === prev) ? prev : (res.teachers[0]?.id ?? ''),
+      );
+      setRecapClassId((prev) =>
+        prev && res.recaps.some((r) => r.classId === prev) ? prev : (res.recaps[0]?.classId ?? ''),
+      );
+      const nonAdminUsers = res.users.filter((u) => u.role !== 'admin');
+      setResetUserId((prev) =>
+        prev && nonAdminUsers.some((u) => u.id === prev) ? prev : (nonAdminUsers[0]?.id ?? ''),
+      );
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -187,7 +235,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
     } finally {
       setLoading(false);
     }
-  }, [attNis, attScheduleId, newStuClassId, newClassHomeroom, newSchClassId, newSchTeacherId, recapClassId, resetUserId]);
+  }, []);
 
   useEffect(() => {
     loadData();
@@ -209,11 +257,12 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
           strictGeofence,
         }),
       });
+      await refreshBranding();
+      await loadData({ syncForms: true });
       setFeedback({
         type: 'ok',
         text: `Pengaturan radius presensi sekolah (${radiusMeters} m) berhasil diperbarui.`,
       });
-      await loadData();
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -329,7 +378,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       });
       setLogoFile(null);
       await refreshBranding();
-      await loadData();
+      await loadData({ syncForms: true });
       setFeedback({
         type: 'ok',
         text: 'Tampilan, tema warna, dan logo sekolah berhasil diperbarui di seluruh portal.',
@@ -354,7 +403,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       });
       setLogoFile(null);
       await refreshBranding();
-      await loadData();
+      await loadData({ syncForms: true });
       setFeedback({ type: 'ok', text: 'Logo dikembalikan ke logo bawaan sistem.' });
     } catch (err) {
       setFeedback({
@@ -368,6 +417,8 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
 
   async function handleAddTeacher(e: React.FormEvent) {
     e.preventDefault();
+    if (savingTeacher) return;
+    setSavingTeacher(true);
     setFeedback(null);
     try {
       await apiRequest('/api/admin/teachers', {
@@ -383,18 +434,22 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       setNewTeacherNip('');
       setNewTeacherName('');
       setNewTeacherPass('');
-      setFeedback({ type: 'ok', text: 'Akun Guru baru berhasil dibuat dan siap digunakan untuk masuk.' });
+      setFeedback({ type: 'ok', text: 'Akun Guru baru berhasil dibuat dan tersimpan permanen.' });
       await loadData();
     } catch (err) {
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'Gagal menambah guru.',
       });
+    } finally {
+      setSavingTeacher(false);
     }
   }
 
   async function handleAddStudent(e: React.FormEvent) {
     e.preventDefault();
+    if (savingStudent) return;
+    setSavingStudent(true);
     setFeedback(null);
     try {
       await apiRequest('/api/admin/students', {
@@ -415,18 +470,22 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       setNewParentName('');
       setNewParentUsername('');
       setNewParentPass('');
-      setFeedback({ type: 'ok', text: 'Data siswa baru berhasil ditambahkan.' });
+      setFeedback({ type: 'ok', text: 'Data siswa baru berhasil ditambahkan dan tersimpan.' });
       await loadData();
     } catch (err) {
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'Gagal menambah siswa.',
       });
+    } finally {
+      setSavingStudent(false);
     }
   }
 
   async function handleAddClass(e: React.FormEvent) {
     e.preventDefault();
+    if (savingClass) return;
+    setSavingClass(true);
     setFeedback(null);
     try {
       await apiRequest('/api/admin/classes', {
@@ -434,18 +493,22 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
         body: JSON.stringify({ name: newClassName, homeroomTeacherId: newClassHomeroom }),
       });
       setNewClassName('');
-      setFeedback({ type: 'ok', text: 'Kelas baru berhasil dibuat.' });
+      setFeedback({ type: 'ok', text: 'Kelas baru berhasil dibuat dan tersimpan.' });
       await loadData();
     } catch (err) {
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'Gagal membuat kelas.',
       });
+    } finally {
+      setSavingClass(false);
     }
   }
 
   async function handleAddSchedule(e: React.FormEvent) {
     e.preventDefault();
+    if (savingSchedule) return;
+    setSavingSchedule(true);
     setFeedback(null);
     try {
       await apiRequest('/api/admin/schedules', {
@@ -466,6 +529,191 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'Gagal menambah jadwal.',
+      });
+    } finally {
+      setSavingSchedule(false);
+    }
+  }
+
+  async function handleSaveClassEdit(classId: string) {
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/admin/classes/${encodeURIComponent(classId)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ name: editClassName, homeroomTeacherId: editClassHomeroom }),
+      });
+      setEditingClassId(null);
+      setFeedback({ type: 'ok', text: 'Perubahan data kelas berhasil disimpan.' });
+      await loadData();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal memperbarui kelas.',
+      });
+    }
+  }
+
+  async function handleDeleteClass(classId: string) {
+    const key = `cls:${classId}`;
+    if (confirmDeleteKey !== key) {
+      setConfirmDeleteKey(key);
+      return;
+    }
+    setConfirmDeleteKey(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/admin/classes/${encodeURIComponent(classId)}`, { method: 'DELETE' });
+      setFeedback({ type: 'ok', text: 'Kelas dan jadwal terkait berhasil dihapus.' });
+      await loadData();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghapus kelas.',
+      });
+    }
+  }
+
+  async function handleDeleteSchedule(scheduleId: string) {
+    const key = `sch:${scheduleId}`;
+    if (confirmDeleteKey !== key) {
+      setConfirmDeleteKey(key);
+      return;
+    }
+    setConfirmDeleteKey(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/admin/schedules/${encodeURIComponent(scheduleId)}`, { method: 'DELETE' });
+      setFeedback({ type: 'ok', text: 'Jadwal pelajaran berhasil dihapus.' });
+      await loadData();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghapus jadwal.',
+      });
+    }
+  }
+
+  async function handleSaveTeacherEdit(teacherId: string) {
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/admin/teachers/${encodeURIComponent(teacherId)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          nip: editTeacherNip,
+          name: editTeacherName,
+          isHomeroom: editTeacherHomeroom,
+          isPicketOrBk: editTeacherPicket,
+        }),
+      });
+      setEditingTeacherId(null);
+      setFeedback({ type: 'ok', text: 'Data guru berhasil diperbarui dan tersimpan.' });
+      await loadData();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal memperbarui data guru.',
+      });
+    }
+  }
+
+  async function handleDeleteTeacher(teacherId: string) {
+    const key = `tch:${teacherId}`;
+    if (confirmDeleteKey !== key) {
+      setConfirmDeleteKey(key);
+      return;
+    }
+    setConfirmDeleteKey(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/admin/teachers/${encodeURIComponent(teacherId)}`, { method: 'DELETE' });
+      setFeedback({ type: 'ok', text: 'Akun guru berhasil dihapus.' });
+      await loadData();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghapus guru.',
+      });
+    }
+  }
+
+  async function handleSaveStudentEdit(nis: string) {
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/admin/students/${encodeURIComponent(nis)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: editStudentName,
+          classId: editStudentClassId,
+          parentName: editStudentParentName,
+        }),
+      });
+      setEditingStudentNis(null);
+      setFeedback({ type: 'ok', text: 'Data siswa berhasil diperbarui dan tersimpan.' });
+      await loadData();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal memperbarui data siswa.',
+      });
+    }
+  }
+
+  async function handleDeleteStudent(nis: string) {
+    const key = `stu:${nis}`;
+    if (confirmDeleteKey !== key) {
+      setConfirmDeleteKey(key);
+      return;
+    }
+    setConfirmDeleteKey(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/admin/students/${encodeURIComponent(nis)}`, { method: 'DELETE' });
+      setFeedback({ type: 'ok', text: 'Data siswa berhasil dihapus.' });
+      await loadData();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghapus siswa.',
+      });
+    }
+  }
+
+  async function handleDeleteTask(taskId: string) {
+    const key = `task:${taskId}`;
+    if (confirmDeleteKey !== key) {
+      setConfirmDeleteKey(key);
+      return;
+    }
+    setConfirmDeleteKey(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' });
+      setFeedback({ type: 'ok', text: 'Tugas / Pre-test berhasil dihapus.' });
+      await loadData();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghapus tugas.',
+      });
+    }
+  }
+
+  async function handleDeleteAttendance(attId: string) {
+    const key = `att:${attId}`;
+    if (confirmDeleteKey !== key) {
+      setConfirmDeleteKey(key);
+      return;
+    }
+    setConfirmDeleteKey(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/admin/attendance/${encodeURIComponent(attId)}`, { method: 'DELETE' });
+      setFeedback({ type: 'ok', text: 'Catatan presensi berhasil dihapus.' });
+      await loadData();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghapus catatan presensi.',
       });
     }
   }
@@ -519,6 +767,47 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'Gagal mengubah kata sandi Administrator.',
+      });
+    }
+  }
+
+  async function handleExportBackup() {
+    setFeedback(null);
+    try {
+      await downloadAdminBackup();
+      setFeedback({ type: 'ok', text: 'Cadangan seluruh data sekolah berhasil diunduh.' });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal mengunduh cadangan data.',
+      });
+    }
+  }
+
+  async function handleImportBackup(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setFeedback(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const res = await apiRequest<{
+        counts: { classes: number; teachers: number; students: number; attendances: number };
+      }>('/api/admin/backup/restore', {
+        method: 'POST',
+        body: JSON.stringify({ backup: parsed }),
+      });
+      await refreshBranding();
+      await loadData({ syncForms: true });
+      setFeedback({
+        type: 'ok',
+        text: `Data sekolah berhasil dipulihkan (${res.counts.classes} kelas, ${res.counts.teachers} guru, ${res.counts.students} siswa, ${res.counts.attendances} presensi).`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal memulihkan data dari berkas cadangan JSON.',
       });
     }
   }
@@ -904,7 +1193,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                             <td className="px-4 py-2.5 text-slate-600">{att.subject}</td>
                             <td className="px-4 py-2.5"><StatusTag status={att.status} /></td>
                             <td className="px-4 py-2.5">
-                              <div className="inline-flex gap-1">
+                              <div className="inline-flex flex-wrap items-center gap-1">
                                 {(['Hadir', 'Izin', 'Sakit', 'Alpa'] as AttendanceStatus[]).map((st) => (
                                   <button
                                     key={st}
@@ -919,6 +1208,18 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                                     {st}
                                   </button>
                                 ))}
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteAttendance(att.id)}
+                                  className={`px-2 py-1 text-xs rounded border inline-flex items-center gap-1 ${
+                                    confirmDeleteKey === `att:${att.id}`
+                                      ? 'bg-red-600 text-white border-red-600'
+                                      : 'bg-white text-red-700 border-red-200 hover:bg-red-50'
+                                  }`}
+                                >
+                                  <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                  <span>{confirmDeleteKey === `att:${att.id}` ? 'Yakin Hapus?' : 'Hapus'}</span>
+                                </button>
                               </div>
                             </td>
                           </tr>
@@ -1180,13 +1481,27 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                           </div>
                           <h3 className="font-display font-semibold text-base text-slate-900">{t.title}</h3>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => setExpandedTaskId(isOpen ? null : t.id)}
-                          className="px-3 py-1.5 text-xs font-semibold border border-slate-300 rounded hover:bg-slate-50"
-                        >
-                          {isOpen ? 'Tutup Pengumpulan' : `Lihat Pengumpulan (${t.submissions.length})`}
-                        </button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setExpandedTaskId(isOpen ? null : t.id)}
+                            className="px-3 py-1.5 text-xs font-semibold border border-slate-300 rounded hover:bg-slate-50"
+                          >
+                            {isOpen ? 'Tutup Pengumpulan' : `Lihat Pengumpulan (${t.submissions.length})`}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteTask(t.id)}
+                            className={`inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded border ${
+                              confirmDeleteKey === `task:${t.id}`
+                                ? 'bg-red-600 text-white border-red-600'
+                                : 'border-red-200 text-red-700 hover:bg-red-50'
+                            }`}
+                          >
+                            <Trash2 className="w-3 h-3" aria-hidden="true" />
+                            <span>{confirmDeleteKey === `task:${t.id}` ? 'Yakin Hapus?' : 'Hapus'}</span>
+                          </button>
+                        </div>
                       </div>
 
                       {isOpen && (
@@ -1316,9 +1631,10 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                     </div>
                     <button
                       type="submit"
-                      className="w-full py-2 px-4 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md"
+                      disabled={savingTeacher}
+                      className="w-full py-2 px-4 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-50"
                     >
-                      Simpan Akun Guru
+                      {savingTeacher ? 'Menyimpan...' : 'Simpan Akun Guru'}
                     </button>
                   </form>
                 </section>
@@ -1439,10 +1755,10 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                     </div>
                     <button
                       type="submit"
-                      disabled={data.classes.length === 0}
+                      disabled={data.classes.length === 0 || savingStudent}
                       className="w-full py-2 px-4 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-50"
                     >
-                      Simpan Siswa Baru
+                      {savingStudent ? 'Menyimpan...' : 'Simpan Siswa Baru'}
                     </button>
                   </form>
                 </section>
@@ -1477,9 +1793,10 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                     </select>
                     <button
                       type="submit"
-                      className="px-4 py-2 bg-slate-900 text-white text-xs font-semibold rounded-md"
+                      disabled={savingClass}
+                      className="px-4 py-2 bg-slate-900 text-white text-xs font-semibold rounded-md disabled:opacity-50"
                     >
-                      Buat Kelas
+                      {savingClass ? 'Menyimpan...' : 'Buat Kelas'}
                     </button>
                   </form>
 
@@ -1552,12 +1869,144 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                     />
                     <button
                       type="submit"
-                      disabled={data.classes.length === 0 || data.teachers.length === 0}
+                      disabled={data.classes.length === 0 || data.teachers.length === 0 || savingSchedule}
                       className="col-span-2 py-2 bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white text-xs font-semibold rounded-md disabled:opacity-50"
                     >
-                      Simpan Jadwal Pelajaran
+                      {savingSchedule ? 'Menyimpan...' : 'Simpan Jadwal Pelajaran'}
                     </button>
                   </form>
+
+                  {data.classes.length > 0 && (
+                    <div className="mt-5 pt-4 border-t border-slate-200 space-y-2">
+                      <div className="text-xs font-semibold text-slate-700">
+                        Daftar Kelas Tersimpan ({data.classes.length})
+                      </div>
+                      <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                        {data.classes.map((cls) => {
+                          const homeroomName = data.teachers.find((t) => t.id === cls.homeroomTeacherId)?.name;
+                          const isEditing = editingClassId === cls.id;
+                          return (
+                            <div
+                              key={cls.id}
+                              className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded border border-slate-200 bg-slate-50 text-xs"
+                            >
+                              {isEditing ? (
+                                <div className="flex flex-wrap items-center gap-1.5 flex-1">
+                                  <input
+                                    type="text"
+                                    aria-label="Edit nama kelas"
+                                    value={editClassName}
+                                    onChange={(e) => setEditClassName(e.target.value)}
+                                    className="px-2 py-1 border border-slate-300 rounded bg-white text-xs min-w-[110px]"
+                                  />
+                                  <select
+                                    aria-label="Edit wali kelas"
+                                    value={editClassHomeroom}
+                                    onChange={(e) => setEditClassHomeroom(e.target.value)}
+                                    className="px-2 py-1 border border-slate-300 rounded bg-white text-xs"
+                                  >
+                                    <option value="">-- Tanpa Wali Kelas --</option>
+                                    {data.teachers.map((t) => (
+                                      <option key={t.id} value={t.id}>{t.name}</option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSaveClassEdit(cls.id)}
+                                    className="px-2 py-1 bg-emerald-600 text-white rounded text-[11px] font-semibold inline-flex items-center gap-1"
+                                  >
+                                    <Check className="w-3 h-3" aria-hidden="true" />
+                                    <span>Simpan</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingClassId(null)}
+                                    className="px-2 py-1 border border-slate-300 bg-white rounded text-[11px]"
+                                  >
+                                    Batal
+                                  </button>
+                                </div>
+                              ) : (
+                                <>
+                                  <div>
+                                    <span className="font-semibold text-slate-900">{cls.name}</span>
+                                    {homeroomName && (
+                                      <span className="ml-2 text-slate-500">· Wali: {homeroomName}</span>
+                                    )}
+                                  </div>
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEditingClassId(cls.id);
+                                        setEditClassName(cls.name);
+                                        setEditClassHomeroom(cls.homeroomTeacherId || '');
+                                      }}
+                                      className="px-2 py-1 border border-slate-300 bg-white hover:bg-slate-100 rounded text-[11px] inline-flex items-center gap-1"
+                                    >
+                                      <Pencil className="w-3 h-3" aria-hidden="true" />
+                                      <span>Edit</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteClass(cls.id)}
+                                      className={`px-2 py-1 rounded text-[11px] border inline-flex items-center gap-1 ${
+                                        confirmDeleteKey === `cls:${cls.id}`
+                                          ? 'bg-red-600 text-white border-red-600'
+                                          : 'border-red-200 bg-white text-red-700 hover:bg-red-50'
+                                      }`}
+                                    >
+                                      <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                      <span>{confirmDeleteKey === `cls:${cls.id}` ? 'Yakin?' : 'Hapus'}</span>
+                                    </button>
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {data.schedules.length > 0 && (
+                    <div className="mt-4 pt-4 border-t border-slate-200 space-y-2">
+                      <div className="text-xs font-semibold text-slate-700">
+                        Jadwal Pelajaran Tersimpan ({data.schedules.length})
+                      </div>
+                      <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                        {data.schedules.map((sc) => {
+                          const clsName = data.classes.find((c) => c.id === sc.classId)?.name ?? '-';
+                          const tName = data.teachers.find((t) => t.id === sc.teacherId)?.name ?? '-';
+                          return (
+                            <div
+                              key={sc.id}
+                              className="flex items-center justify-between gap-2 px-3 py-1.5 rounded border border-slate-200 bg-slate-50 text-xs"
+                            >
+                              <div className="min-w-0 truncate">
+                                <span className="font-semibold text-slate-900">{sc.subject}</span>
+                                <span className="text-slate-500">
+                                  {' '}· {clsName} · {tName} ({sc.dayOfWeek} {sc.timeSlot})
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteSchedule(sc.id)}
+                                className={`shrink-0 px-2 py-0.5 rounded text-[11px] border inline-flex items-center gap-1 ${
+                                  confirmDeleteKey === `sch:${sc.id}`
+                                    ? 'bg-red-600 text-white border-red-600'
+                                    : 'border-red-200 bg-white text-red-700 hover:bg-red-50'
+                                }`}
+                              >
+                                <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                <span>{confirmDeleteKey === `sch:${sc.id}` ? 'Yakin?' : 'Hapus'}</span>
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </section>
 
                 {/* Password Management (Admin & Users) */}
@@ -1672,16 +2121,124 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                           <th className="px-6 py-3 font-semibold">NIP / ID</th>
                           <th className="px-6 py-3 font-semibold">Nama Guru</th>
                           <th className="px-6 py-3 font-semibold">Peran Akademik</th>
+                          <th className="px-6 py-3 font-semibold text-right">Aksi</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200">
-                        {data.teachers.map((t) => (
-                          <tr key={t.id} className="hover:bg-slate-50">
-                            <td className="px-6 py-3 font-mono tabular-nums text-slate-600">{t.nip}</td>
-                            <td className="px-6 py-3 font-medium text-slate-900">{t.name}</td>
-                            <td className="px-6 py-3 text-slate-600">{t.subRole}</td>
-                          </tr>
-                        ))}
+                        {data.teachers.map((t) => {
+                          const isEditing = editingTeacherId === t.id;
+                          return (
+                            <tr key={t.id} className="hover:bg-slate-50">
+                              <td className="px-6 py-3 font-mono tabular-nums text-slate-600">
+                                {isEditing ? (
+                                  <input
+                                    type="text"
+                                    aria-label="Edit NIP Guru"
+                                    value={editTeacherNip}
+                                    onChange={(e) => setEditTeacherNip(e.target.value)}
+                                    className="px-2 py-1 text-xs font-mono border border-slate-300 rounded w-28"
+                                  />
+                                ) : (
+                                  t.nip
+                                )}
+                              </td>
+                              <td className="px-6 py-3 font-medium text-slate-900">
+                                {isEditing ? (
+                                  <input
+                                    type="text"
+                                    aria-label="Edit Nama Guru"
+                                    value={editTeacherName}
+                                    onChange={(e) => setEditTeacherName(e.target.value)}
+                                    className="px-2 py-1 text-xs border border-slate-300 rounded w-full max-w-xs"
+                                  />
+                                ) : (
+                                  t.name
+                                )}
+                              </td>
+                              <td className="px-6 py-3 text-slate-600">
+                                {isEditing ? (
+                                  <div className="flex flex-wrap gap-3 text-xs">
+                                    <label className="inline-flex items-center gap-1.5">
+                                      <input
+                                        type="checkbox"
+                                        checked={editTeacherHomeroom}
+                                        onChange={(e) => setEditTeacherHomeroom(e.target.checked)}
+                                      />
+                                      <span>Wali Kelas</span>
+                                    </label>
+                                    <label className="inline-flex items-center gap-1.5">
+                                      <input
+                                        type="checkbox"
+                                        checked={editTeacherPicket}
+                                        onChange={(e) => setEditTeacherPicket(e.target.checked)}
+                                      />
+                                      <span>Piket &amp; BK</span>
+                                    </label>
+                                  </div>
+                                ) : (
+                                  t.subRole
+                                )}
+                              </td>
+                              <td className="px-6 py-3 text-right">
+                                <div className="inline-flex items-center gap-1.5">
+                                  {isEditing ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSaveTeacherEdit(t.id)}
+                                        className="px-2.5 py-1 bg-emerald-600 text-white rounded text-xs font-semibold inline-flex items-center gap-1"
+                                      >
+                                        <Check className="w-3 h-3" aria-hidden="true" />
+                                        <span>Simpan</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingTeacherId(null)}
+                                        className="px-2 py-1 border border-slate-300 rounded text-xs inline-flex items-center gap-1"
+                                      >
+                                        <X className="w-3 h-3" aria-hidden="true" />
+                                        <span>Batal</span>
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingTeacherId(t.id);
+                                          setEditTeacherNip(t.nip);
+                                          setEditTeacherName(t.name);
+                                          setEditTeacherHomeroom(
+                                            t.isHomeroom ?? t.subRole.includes('Wali Kelas'),
+                                          );
+                                          setEditTeacherPicket(
+                                            t.isPicketOrBk ?? t.subRole.includes('BK'),
+                                          );
+                                        }}
+                                        className="px-2.5 py-1 border border-slate-300 rounded text-xs hover:bg-slate-100 inline-flex items-center gap-1"
+                                      >
+                                        <Pencil className="w-3 h-3" aria-hidden="true" />
+                                        <span>Edit</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteTeacher(t.id)}
+                                        className={`px-2.5 py-1 rounded text-xs border inline-flex items-center gap-1 ${
+                                          confirmDeleteKey === `tch:${t.id}`
+                                            ? 'bg-red-600 text-white border-red-600'
+                                            : 'border-red-200 text-red-700 hover:bg-red-50'
+                                        }`}
+                                      >
+                                        <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                        <span>{confirmDeleteKey === `tch:${t.id}` ? 'Yakin?' : 'Hapus'}</span>
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -1706,21 +2263,148 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                           <th className="px-6 py-3 font-semibold">Nama Siswa</th>
                           <th className="px-6 py-3 font-semibold">Kelas</th>
                           <th className="px-6 py-3 font-semibold">Orang Tua / Wali</th>
+                          <th className="px-6 py-3 font-semibold text-right">Aksi</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200">
-                        {data.students.map((st) => (
-                          <tr key={st.nis} className="hover:bg-slate-50">
-                            <td className="px-6 py-3 font-mono tabular-nums text-slate-600">{st.nis}</td>
-                            <td className="px-6 py-3 font-medium text-slate-900">{st.name}</td>
-                            <td className="px-6 py-3 text-slate-600">{st.className}</td>
-                            <td className="px-6 py-3 text-slate-600">{st.parentName}</td>
-                          </tr>
-                        ))}
+                        {data.students.map((st) => {
+                          const isEditing = editingStudentNis === st.nis;
+                          return (
+                            <tr key={st.nis} className="hover:bg-slate-50">
+                              <td className="px-6 py-3 font-mono tabular-nums text-slate-600">{st.nis}</td>
+                              <td className="px-6 py-3 font-medium text-slate-900">
+                                {isEditing ? (
+                                  <input
+                                    type="text"
+                                    aria-label="Edit Nama Siswa"
+                                    value={editStudentName}
+                                    onChange={(e) => setEditStudentName(e.target.value)}
+                                    className="px-2 py-1 text-xs border border-slate-300 rounded w-full max-w-xs"
+                                  />
+                                ) : (
+                                  st.name
+                                )}
+                              </td>
+                              <td className="px-6 py-3 text-slate-600">
+                                {isEditing ? (
+                                  <select
+                                    aria-label="Edit Kelas Siswa"
+                                    value={editStudentClassId}
+                                    onChange={(e) => setEditStudentClassId(e.target.value)}
+                                    className="px-2 py-1 text-xs border border-slate-300 rounded bg-white"
+                                  >
+                                    {data.classes.map((c) => (
+                                      <option key={c.id} value={c.id}>{c.name}</option>
+                                    ))}
+                                  </select>
+                                ) : (
+                                  st.className
+                                )}
+                              </td>
+                              <td className="px-6 py-3 text-slate-600">
+                                {isEditing && st.parentName !== '-' ? (
+                                  <input
+                                    type="text"
+                                    aria-label="Edit Nama Orang Tua"
+                                    value={editStudentParentName}
+                                    onChange={(e) => setEditStudentParentName(e.target.value)}
+                                    className="px-2 py-1 text-xs border border-slate-300 rounded w-full max-w-[160px]"
+                                  />
+                                ) : (
+                                  st.parentName
+                                )}
+                              </td>
+                              <td className="px-6 py-3 text-right">
+                                <div className="inline-flex items-center gap-1.5">
+                                  {isEditing ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSaveStudentEdit(st.nis)}
+                                        className="px-2.5 py-1 bg-emerald-600 text-white rounded text-xs font-semibold inline-flex items-center gap-1"
+                                      >
+                                        <Check className="w-3 h-3" aria-hidden="true" />
+                                        <span>Simpan</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingStudentNis(null)}
+                                        className="px-2 py-1 border border-slate-300 rounded text-xs inline-flex items-center gap-1"
+                                      >
+                                        <X className="w-3 h-3" aria-hidden="true" />
+                                        <span>Batal</span>
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingStudentNis(st.nis);
+                                          setEditStudentName(st.name);
+                                          setEditStudentClassId(st.classId);
+                                          setEditStudentParentName(st.parentName === '-' ? '' : st.parentName);
+                                        }}
+                                        className="px-2.5 py-1 border border-slate-300 rounded text-xs hover:bg-slate-100 inline-flex items-center gap-1"
+                                      >
+                                        <Pencil className="w-3 h-3" aria-hidden="true" />
+                                        <span>Edit</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteStudent(st.nis)}
+                                        className={`px-2.5 py-1 rounded text-xs border inline-flex items-center gap-1 ${
+                                          confirmDeleteKey === `stu:${st.nis}`
+                                            ? 'bg-red-600 text-white border-red-600'
+                                            : 'border-red-200 text-red-700 hover:bg-red-50'
+                                        }`}
+                                      >
+                                        <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                        <span>{confirmDeleteKey === `stu:${st.nis}` ? 'Yakin?' : 'Hapus'}</span>
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
                 )}
+              </section>
+              {/* Backup & Restore School Data */}
+              <section className="bg-white border border-slate-200 rounded-lg p-6 flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="font-display font-semibold text-base text-slate-900">
+                    Cadangan &amp; Pemulihan Data Sekolah (Ekspor / Impor JSON)
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Simpan salinan seluruh akun, kelas, jadwal, presensi, perizinan, dan tugas agar data mudah dipulihkan kapan saja.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={handleExportBackup}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-slate-300 rounded-md bg-white hover:bg-slate-50 text-slate-800"
+                  >
+                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Unduh Cadangan Data</span>
+                  </button>
+                  <label className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[var(--brand-primary,#1D4ED8)] hover:opacity-90 text-white rounded-md cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Pulihkan dari Cadangan</span>
+                    <input
+                      type="file"
+                      accept=".json,application/json"
+                      aria-label="Pulihkan dari Cadangan JSON"
+                      onChange={handleImportBackup}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
               </section>
             </div>
           )}

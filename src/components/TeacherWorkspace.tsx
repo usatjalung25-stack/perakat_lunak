@@ -130,14 +130,14 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
     try {
       const res = await apiRequest<TeacherDashboardData>('/api/teacher/dashboard');
       setData(res);
-      if (!selectedScheduleId && res.schedules.length > 0) {
-        setSelectedScheduleId(res.schedules[0]!.id);
+      if (res.schedules.length > 0) {
+        setSelectedScheduleId((prev) => prev || res.schedules[0]!.id);
       }
-      if (!recapClassId && res.recaps.length > 0) {
-        setRecapClassId(res.recaps[0]!.classId);
+      if (res.recaps.length > 0) {
+        setRecapClassId((prev) => prev || res.recaps[0]!.classId);
       }
-      if (!bkNis && res.students.length > 0) {
-        setBkNis(res.students[0]!.nis);
+      if (res.students.length > 0) {
+        setBkNis((prev) => prev || res.students[0]!.nis);
       }
     } catch (err) {
       setFeedback({
@@ -147,7 +147,7 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
     } finally {
       setLoading(false);
     }
-  }, [selectedScheduleId, recapClassId, bkNis]);
+  }, []);
 
   useEffect(() => {
     loadData();

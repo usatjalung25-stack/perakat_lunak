@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { Pool } from 'pg';
 import type {
   PublicUser,
   QrAttendanceSession,
@@ -57,8 +58,118 @@ export function getRedisConfig(): RedisRestConfig | null {
     process.env.UPSTASH_REDIS_REST_TOKEN ||
     ''
   ).trim();
-  if (!url || !token) return null;
-  return { url: url.replace(/\/+$/, ''), token };
+  if (!url || !token || /^MY_/i.test(url) || /^MY_/i.test(token)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    return { url: url.replace(/\/+$/, ''), token };
+  } catch {
+    return null;
+  }
+}
+
+export function getPostgresUrl(): string | null {
+  const raw = (
+    process.env.POSTGRES_URL ||
+    process.env.DATABASE_URL ||
+    process.env.POSTGRES_PRISMA_URL ||
+    ''
+  ).trim();
+  if (!raw || /^MY_/i.test(raw)) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+      return null;
+    }
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+let pgPool: Pool | null = null;
+let pgPoolUrl: string | null = null;
+let pgSchemaReady = false;
+
+function getPgPool(): Pool | null {
+  const connUrl = getPostgresUrl();
+  if (!connUrl) return null;
+  if (pgPool && pgPoolUrl === connUrl) return pgPool;
+  const needsSsl = !/localhost|127\.0\.0\.1/i.test(connUrl) && !/sslmode=disable/i.test(connUrl);
+  pgPool = new Pool({
+    connectionString: connUrl,
+    max: 5,
+    connectionTimeoutMillis: 10000,
+    ...(needsSsl ? { ssl: { rejectUnauthorized: false } } : {}),
+  });
+  pgPool.on('error', (err) => {
+    console.error('Postgres pool idle error:', err);
+  });
+  pgPoolUrl = connUrl;
+  pgSchemaReady = false;
+  return pgPool;
+}
+
+async function ensurePgTable(pool: Pool): Promise<void> {
+  if (pgSchemaReady) return;
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS siakad_kv (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      expires_at BIGINT
+    )
+  `);
+  pgSchemaReady = true;
+}
+
+async function pgGet(pool: Pool, key: string): Promise<string | null> {
+  await ensurePgTable(pool);
+  const res = await pool.query<{ value: string; expires_at: string | null }>(
+    'SELECT value, expires_at FROM siakad_kv WHERE key = $1',
+    [key],
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  if (row.expires_at !== null) {
+    const expMs = Number(row.expires_at);
+    if (Number.isFinite(expMs) && Date.now() > expMs) {
+      await pool.query('DELETE FROM siakad_kv WHERE key = $1', [key]);
+      return null;
+    }
+  }
+  return row.value;
+}
+
+async function pgSet(
+  pool: Pool,
+  key: string,
+  value: string,
+  options?: { ttlSeconds?: number; nx?: boolean },
+): Promise<void> {
+  await ensurePgTable(pool);
+  const expiresAt = options?.ttlSeconds ? Date.now() + options.ttlSeconds * 1000 : null;
+  if (options?.nx) {
+    await pool.query(
+      'INSERT INTO siakad_kv (key, value, expires_at) VALUES ($1, $2, $3) ON CONFLICT (key) DO NOTHING',
+      [key, value, expiresAt],
+    );
+    return;
+  }
+  await pool.query(
+    `INSERT INTO siakad_kv (key, value, expires_at)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at`,
+    [key, value, expiresAt],
+  );
+}
+
+async function pgDel(pool: Pool, key: string): Promise<void> {
+  await ensurePgTable(pool);
+  await pool.query('DELETE FROM siakad_kv WHERE key = $1', [key]);
 }
 
 export function isServerlessRuntime(): boolean {
@@ -105,7 +216,6 @@ function ensureDirs(): { dataDir: string; dbFile: string; uploadsDir: string } {
     activeDataDir = candidateDir;
     return { dataDir: candidateDir, dbFile: candidateDb, uploadsDir: candidateUploads };
   } catch {
-    // Fallback to OS temp dir if primary directory is read-only (e.g. serverless container)
     const fallbackDir = path.join(os.tmpdir(), 'siakad-data');
     const fallbackDb = path.resolve(fallbackDir, 'school_portal.json');
     const fallbackUploads = path.resolve(fallbackDir, 'uploads');
@@ -120,9 +230,10 @@ function ensureDirs(): { dataDir: string; dbFile: string; uploadsDir: string } {
   }
 }
 
-export type PersistenceMode = 'redis' | 'local-file' | 'tmp-ephemeral';
+export type PersistenceMode = 'postgres' | 'redis' | 'local-file' | 'tmp-ephemeral';
 
 export function getPersistenceMode(): PersistenceMode {
+  if (getPostgresUrl()) return 'postgres';
   if (getRedisConfig()) return 'redis';
   const dir = activeDataDir ?? resolveDataDir();
   if (dir.startsWith(os.tmpdir()) || isServerlessRuntime()) {
@@ -151,6 +262,57 @@ async function redisCommand<T = unknown>(
     throw new Error(data.error);
   }
   return (data.result ?? null) as T | null;
+}
+
+async function cloudGet(key: string): Promise<string | null> {
+  const pg = getPgPool();
+  if (pg) {
+    return pgGet(pg, key);
+  }
+  const redis = getRedisConfig();
+  if (redis) {
+    return redisCommand<string>(redis, ['GET', key]);
+  }
+  return null;
+}
+
+async function cloudSet(
+  key: string,
+  value: string,
+  options?: { ttlSeconds?: number; nx?: boolean },
+): Promise<void> {
+  const pg = getPgPool();
+  if (pg) {
+    await pgSet(pg, key, value, options);
+    return;
+  }
+  const redis = getRedisConfig();
+  if (redis) {
+    const cmd: Array<string | number> = ['SET', key, value];
+    if (options?.ttlSeconds) {
+      cmd.push('EX', options.ttlSeconds);
+    }
+    if (options?.nx) {
+      cmd.push('NX');
+    }
+    await redisCommand(redis, cmd);
+  }
+}
+
+async function cloudDel(key: string): Promise<void> {
+  const pg = getPgPool();
+  if (pg) {
+    await pgDel(pg, key);
+    return;
+  }
+  const redis = getRedisConfig();
+  if (redis) {
+    await redisCommand(redis, ['DEL', key]);
+  }
+}
+
+export function hasCloudDatabase(): boolean {
+  return Boolean(getPostgresUrl() || getRedisConfig());
 }
 
 export function createInitialSeed(): SchoolDatabase {
@@ -202,7 +364,7 @@ export function createInitialSeed(): SchoolDatabase {
   };
 }
 
-function normalizeDb(parsed: Partial<SchoolDatabase>): SchoolDatabase {
+export function normalizeDb(parsed: Partial<SchoolDatabase>): SchoolDatabase {
   const base = createInitialSeed();
   const normalized: SchoolDatabase = {
     settings: {
@@ -224,7 +386,11 @@ function normalizeDb(parsed: Partial<SchoolDatabase>): SchoolDatabase {
     submissions: Array.isArray(parsed.submissions) ? parsed.submissions : [],
   };
 
-  // Ensure legacy unclaimed admin is upgraded to ADmin28 if upgrading an older database
+  const hasAdmin = normalized.users.some((u) => u.role === 'admin' && u.active);
+  if (!hasAdmin) {
+    normalized.users.unshift(base.users[0]!);
+  }
+
   const legacyAdmin = normalized.users.find(
     (u) => u.id === 'u-admin' && u.role === 'admin' && u.username === 'admin' && !u.passwordHash,
   );
@@ -244,38 +410,60 @@ export function resetStoreCacheForTests(): void {
   cachedDb = null;
   activeDataDir = null;
   sharedSecretInitialized = false;
+  if (pgPool) {
+    pgPool.end().catch(() => {});
+    pgPool = null;
+    pgPoolUrl = null;
+    pgSchemaReady = false;
+  }
 }
 
 export async function ensureStoreReady(): Promise<SchoolDatabase> {
-  const redis = getRedisConfig();
-  if (redis) {
+  if (hasCloudDatabase()) {
     if (!sharedSecretInitialized && !(process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16)) {
       try {
         const candidate = crypto.randomBytes(32).toString('hex');
-        await redisCommand(redis, ['SET', REDIS_SECRET_KEY, candidate, 'NX']);
-        const storedSecret = await redisCommand<string>(redis, ['GET', REDIS_SECRET_KEY]);
+        await cloudSet(REDIS_SECRET_KEY, candidate, { nx: true });
+        const storedSecret = await cloudGet(REDIS_SECRET_KEY);
         if (storedSecret) {
           setRuntimeSessionSecret(storedSecret);
           sharedSecretInitialized = true;
         }
       } catch {
-        // Fallback to in-memory ephemeral secret if Redis secret check fails
+        // Fallback to in-memory ephemeral secret if cloud secret lookup fails
       }
     }
 
     try {
-      const raw = await redisCommand<string>(redis, ['GET', REDIS_DB_KEY]);
+      const raw = await cloudGet(REDIS_DB_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<SchoolDatabase>;
         cachedDb = normalizeDb(parsed);
         return cachedDb;
       }
       const seed = createInitialSeed();
-      await redisCommand(redis, ['SET', REDIS_DB_KEY, JSON.stringify(seed)]);
+      await cloudSet(REDIS_DB_KEY, JSON.stringify(seed));
       cachedDb = seed;
       return cachedDb;
     } catch {
-      // Fall back to local/tmp file if Redis is temporarily unreachable
+      // Fall back to local/tmp file if cloud DB is temporarily unreachable
+    }
+  } else if (!sharedSecretInitialized && !(process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16)) {
+    try {
+      const { dataDir } = ensureDirs();
+      const secretFile = path.resolve(dataDir, '.session_secret');
+      let localSecret = '';
+      if (fs.existsSync(secretFile)) {
+        localSecret = fs.readFileSync(secretFile, 'utf8').trim();
+      }
+      if (localSecret.length < 32) {
+        localSecret = crypto.randomBytes(32).toString('hex');
+        fs.writeFileSync(secretFile, localSecret, { encoding: 'utf8', mode: 0o600 });
+      }
+      setRuntimeSessionSecret(localSecret);
+      sharedSecretInitialized = true;
+    } catch {
+      // Fallback to in-memory ephemeral secret if directory is read-only
     }
   }
 
@@ -309,12 +497,24 @@ export function saveDb(db: SchoolDatabase): void {
   }
 }
 
+let writeQueue: Promise<void> = Promise.resolve();
+
 export async function saveDbAsync(db: SchoolDatabase): Promise<void> {
-  saveDb(db);
-  const redis = getRedisConfig();
-  if (redis) {
-    await redisCommand(redis, ['SET', REDIS_DB_KEY, JSON.stringify(db)]);
-  }
+  const runWrite = async () => {
+    saveDb(db);
+    if (hasCloudDatabase()) {
+      const payload = JSON.stringify(db);
+      try {
+        await cloudSet(REDIS_DB_KEY, payload);
+      } catch {
+        await new Promise((r) => setTimeout(r, 150));
+        await cloudSet(REDIS_DB_KEY, payload);
+      }
+    }
+  };
+  const next = writeQueue.then(runWrite, runWrite);
+  writeQueue = next.catch(() => {});
+  await next;
 }
 
 export function toPublicUser(db: SchoolDatabase, user: UserAccount): PublicUser {
@@ -364,7 +564,6 @@ export function validateAndDecodeUpload(
     throw new Error('Ukuran file maksimal 2 MB.');
   }
 
-  // Block embedded active scripts inside SVG uploads to prevent XSS
   if (ext === '.svg') {
     const svgText = buf.toString('utf8');
     if (/<script[\s>]|on[a-z]+\s*=|javascript:/i.test(svgText)) {
@@ -405,18 +604,16 @@ export async function saveSafeUploadFileAsync(
     }
     fs.writeFileSync(resolved, decoded.buffer);
   } catch (err) {
-    if (!getRedisConfig()) {
+    if (!hasCloudDatabase()) {
       throw err;
     }
   }
 
-  const redis = getRedisConfig();
-  if (redis) {
-    await redisCommand(redis, [
-      'SET',
+  if (hasCloudDatabase()) {
+    await cloudSet(
       `${REDIS_UPLOAD_PREFIX}${decoded.storedFileName}`,
       decoded.buffer.toString('base64'),
-    ]);
+    );
   }
 
   return { storedFileName: decoded.storedFileName, safeDisplayName: decoded.safeDisplayName };
@@ -442,9 +639,8 @@ export async function readSafeUploadBufferAsync(storedFileName: string): Promise
     return fs.readFileSync(localPath);
   }
 
-  const redis = getRedisConfig();
-  if (redis) {
-    const b64 = await redisCommand<string>(redis, ['GET', `${REDIS_UPLOAD_PREFIX}${safeName}`]);
+  if (hasCloudDatabase()) {
+    const b64 = await cloudGet(`${REDIS_UPLOAD_PREFIX}${safeName}`);
     if (b64) {
       return Buffer.from(b64, 'base64');
     }
@@ -463,14 +659,12 @@ export function inferMimeFromFilename(filename: string): string {
   return 'application/octet-stream';
 }
 
-// Shared 30-second QR & Sandi session storage (in-memory + Redis sync for multi-instance serverless)
 const localQrSessions = new Map<string, QrAttendanceSession>();
 
 export async function getQrSessionAsync(key: string): Promise<QrAttendanceSession | undefined> {
-  const redis = getRedisConfig();
-  if (redis) {
+  if (hasCloudDatabase()) {
     try {
-      const raw = await redisCommand<string>(redis, ['GET', `${REDIS_QR_PREFIX}${key}`]);
+      const raw = await cloudGet(`${REDIS_QR_PREFIX}${key}`);
       if (raw) {
         const parsed = JSON.parse(raw) as QrAttendanceSession;
         localQrSessions.set(key, parsed);
@@ -486,16 +680,14 @@ export async function getQrSessionAsync(key: string): Promise<QrAttendanceSessio
 
 export async function setQrSessionAsync(key: string, session: QrAttendanceSession): Promise<void> {
   localQrSessions.set(key, session);
-  const redis = getRedisConfig();
-  if (redis) {
-    await redisCommand(redis, ['SET', `${REDIS_QR_PREFIX}${key}`, JSON.stringify(session), 'EX', 60]);
+  if (hasCloudDatabase()) {
+    await cloudSet(`${REDIS_QR_PREFIX}${key}`, JSON.stringify(session), { ttlSeconds: 60 });
   }
 }
 
 export async function deleteQrSessionAsync(key: string): Promise<void> {
   localQrSessions.delete(key);
-  const redis = getRedisConfig();
-  if (redis) {
-    await redisCommand(redis, ['DEL', `${REDIS_QR_PREFIX}${key}`]);
+  if (hasCloudDatabase()) {
+    await cloudDel(`${REDIS_QR_PREFIX}${key}`);
   }
 }

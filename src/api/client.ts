@@ -27,8 +27,10 @@ export async function apiRequest<T>(
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
+  headers.set('X-Requested-With', 'XMLHttpRequest');
 
   const res = await fetch(url, {
+    credentials: 'include',
     ...options,
     headers,
   });
@@ -53,12 +55,29 @@ export async function apiRequest<T>(
       typeof data === 'object' && data !== null && 'error' in data
         ? String((data as { error: unknown }).error)
         : `Permintaan gagal (${res.status})`;
-    if (res.status === 401 && !url.includes('/api/auth/login')) {
-      authToken = null;
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent('siakad-unauthorized', { detail: { message: errMsg } }),
-        );
+    const isAuthProbe =
+      url.includes('/api/auth/login') ||
+      url.includes('/api/auth/me') ||
+      url.includes('/api/auth/session') ||
+      url.includes('/api/auth/logout');
+    if (res.status === 401 && !isAuthProbe) {
+      let stillAuthenticated = false;
+      try {
+        const probeRes = await fetch('/api/auth/session', { credentials: 'include' });
+        if (probeRes.ok) {
+          const probeJson = (await probeRes.json()) as { authenticated?: boolean };
+          stillAuthenticated = Boolean(probeJson.authenticated);
+        }
+      } catch {
+        stillAuthenticated = false;
+      }
+      if (!stillAuthenticated) {
+        authToken = null;
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('siakad-unauthorized', { detail: { message: errMsg } }),
+          );
+        }
       }
     }
     throw new ApiError(errMsg, res.status);
@@ -115,7 +134,10 @@ export async function downloadAuthenticatedUpload(storedPath: string, displayNam
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
-  const res = await fetch(`/api/uploads/${encodeURIComponent(storedPath)}`, { headers });
+  const res = await fetch(`/api/uploads/${encodeURIComponent(storedPath)}`, {
+    credentials: 'include',
+    headers,
+  });
   if (!res.ok) {
     throw new Error('Gagal mengunduh lampiran.');
   }
@@ -124,6 +146,29 @@ export async function downloadAuthenticatedUpload(storedPath: string, displayNam
   const link = document.createElement('a');
   link.href = url;
   link.download = displayName || storedPath;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+export async function downloadAdminBackup(): Promise<void> {
+  const headers = new Headers();
+  if (authToken) {
+    headers.set('Authorization', `Bearer ${authToken}`);
+  }
+  const res = await fetch('/api/admin/backup', {
+    credentials: 'include',
+    headers,
+  });
+  if (!res.ok) {
+    throw new Error('Gagal mengunduh cadangan data sekolah.');
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `siakad-backup-${new Date().toISOString().slice(0, 10)}.json`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);

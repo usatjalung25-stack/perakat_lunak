@@ -2,8 +2,12 @@ import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import type { UserRole } from '../src/shared/types.ts';
 
+export const SESSION_COOKIE_NAME = 'siakad_session';
+export const SESSION_DURATION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 let runtimeSharedSecret: string | null = null;
+let serverlessFallbackSecret: string | null = null;
 
 export function setRuntimeSessionSecret(secret: string | null): void {
   if (secret && secret.length >= 16) {
@@ -11,11 +15,41 @@ export function setRuntimeSessionSecret(secret: string | null): void {
   }
 }
 
+function getServerlessConsistentSecret(): string | null {
+  const isServerless = Boolean(
+    process.env.VERCEL === '1' ||
+      process.env.VERCEL_ENV ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME,
+  );
+  if (!isServerless) return null;
+  if (serverlessFallbackSecret) return serverlessFallbackSecret;
+
+  const runtimeMaterial = [
+    process.env.VERCEL_PROJECT_ID,
+    process.env.VERCEL_ORG_ID,
+    process.env.VERCEL_GIT_REPO_ID,
+    process.env.ADMIN_PASSCODE,
+    process.env.GEMINI_API_KEY,
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .join('|');
+
+  if (!runtimeMaterial) return null;
+  serverlessFallbackSecret = crypto
+    .createHmac('sha256', 'siakad-vercel-session-v1')
+    .update(runtimeMaterial)
+    .digest('hex');
+  return serverlessFallbackSecret;
+}
+
 function getSessionSecret(): string {
   if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16) {
     return process.env.SESSION_SECRET;
   }
-  return runtimeSharedSecret || EPHEMERAL_SECRET;
+  if (runtimeSharedSecret) {
+    return runtimeSharedSecret;
+  }
+  return getServerlessConsistentSecret() || EPHEMERAL_SECRET;
 }
 
 export function hashPassword(password: string): string {
@@ -50,7 +84,7 @@ export interface SessionTokenPayload {
 export function signSessionToken(payload: Omit<SessionTokenPayload, 'exp'>): string {
   const fullPayload: SessionTokenPayload = {
     ...payload,
-    exp: Date.now() + 12 * 60 * 60 * 1000, // 12 hours
+    exp: Date.now() + SESSION_DURATION_MS,
   };
   const data = Buffer.from(JSON.stringify(fullPayload)).toString('base64url');
   const sig = crypto
@@ -83,6 +117,85 @@ export function verifySessionToken(token: string): SessionTokenPayload | null {
   }
 }
 
+export function parseCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  const pairs = cookieHeader.split(';');
+  for (const pair of pairs) {
+    const idx = pair.indexOf('=');
+    if (idx <= 0) continue;
+    const key = pair.slice(0, idx).trim();
+    if (key === name) {
+      try {
+        return decodeURIComponent(pair.slice(idx + 1).trim());
+      } catch {
+        return pair.slice(idx + 1).trim();
+      }
+    }
+  }
+  return null;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const protoHeader = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim().toLowerCase();
+  return req.secure || protoHeader === 'https';
+}
+
+export function setSessionCookie(req: Request, res: Response, token: string): void {
+  const isHttps = isHttpsRequest(req);
+  const maxAgeSeconds = Math.floor(SESSION_DURATION_MS / 1000);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSeconds}`,
+    ...(isHttps ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
+  ];
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+export function clearSessionCookie(req: Request, res: Response): void {
+  const isHttps = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    ...(isHttps ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
+  ];
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function verifyCookieCsrf(req: Request): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return true;
+  }
+  if (req.headers['x-requested-with'] === 'XMLHttpRequest') {
+    return true;
+  }
+  const host = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '')
+    .split(',')[0]
+    ?.trim()
+    .toLowerCase();
+  const origin = req.headers.origin;
+  if (origin && host) {
+    try {
+      return new URL(origin).host.toLowerCase() === host;
+    } catch {
+      return false;
+    }
+  }
+  const referer = req.headers.referer;
+  if (referer && host) {
+    try {
+      return new URL(referer).host.toLowerCase() === host;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export interface AuthenticatedRequest extends Request {
   authUser?: SessionTokenPayload;
 }
@@ -90,11 +203,26 @@ export interface AuthenticatedRequest extends Request {
 export function requireAuth(...allowedRoles: UserRole[]) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     const header = req.headers.authorization;
-    if (!header || !header.startsWith('Bearer ')) {
+    let token: string | null = null;
+    let viaCookie = false;
+
+    if (header && header.startsWith('Bearer ')) {
+      token = header.slice('Bearer '.length).trim();
+    } else {
+      token = parseCookieValue(req.headers.cookie, SESSION_COOKIE_NAME);
+      viaCookie = Boolean(token);
+    }
+
+    if (!token) {
       res.status(401).json({ error: 'Sesi tidak ditemukan. Silakan masuk terlebih dahulu.' });
       return;
     }
-    const token = header.slice('Bearer '.length).trim();
+
+    if (viaCookie && !verifyCookieCsrf(req)) {
+      res.status(403).json({ error: 'Permintaan tidak terverifikasi (CSRF).' });
+      return;
+    }
+
     const payload = verifySessionToken(token);
     if (!payload) {
       res.status(401).json({ error: 'Sesi telah kedaluwarsa atau tidak valid.' });
@@ -158,4 +286,3 @@ export class LoginRateLimiter {
     this.entries.delete(key);
   }
 }
-

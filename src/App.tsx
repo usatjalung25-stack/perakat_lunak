@@ -10,6 +10,7 @@ import type { PortalBranding, PublicUser } from './shared/types.ts';
 
 export default function App() {
   const [user, setUser] = useState<PublicUser | null>(null);
+  const [checkingSession, setCheckingSession] = useState(true);
   const [branding, setBranding] = useState<PortalBranding>(DEFAULT_BRANDING);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
   const [sessionNotice, setSessionNotice] = useState('');
@@ -28,6 +29,30 @@ export default function App() {
   useEffect(() => {
     refreshBranding();
   }, [refreshBranding]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function restoreSession() {
+      try {
+        const res = await apiRequest<{ authenticated: boolean; user: PublicUser | null }>(
+          '/api/auth/session',
+        );
+        if (!cancelled && res.authenticated && res.user) {
+          setUser(res.user);
+        }
+      } catch {
+        // No active session cookie
+      } finally {
+        if (!cancelled) {
+          setCheckingSession(false);
+        }
+      }
+    }
+    restoreSession();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.style.setProperty('--brand-primary', branding.primaryColor || '#1D4ED8');
@@ -59,14 +84,27 @@ export default function App() {
     setUser(nextUser);
   }
 
-  function handleLogout() {
+  async function handleLogout() {
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Ignore network errors on logout
+    }
     setAuthToken(null);
     setSessionNotice('');
     setUser(null);
   }
 
   let content = <LoginPortal onAuthenticated={handleAuthenticated} sessionNotice={sessionNotice} />;
-  if (user?.role === 'admin') {
+  if (checkingSession) {
+    content = (
+      <div className="min-h-screen bg-[#F4F6F9] flex items-center justify-center p-6">
+        <div className="bg-white border border-slate-200 rounded-lg px-6 py-4 text-sm text-slate-600 shadow-xs">
+          Memulihkan sesi portal akademik...
+        </div>
+      </div>
+    );
+  } else if (user?.role === 'admin') {
     content = <AdminWorkspace user={user} onLogout={handleLogout} />;
   } else if (user?.role === 'guru') {
     content = <TeacherWorkspace user={user} onLogout={handleLogout} />;

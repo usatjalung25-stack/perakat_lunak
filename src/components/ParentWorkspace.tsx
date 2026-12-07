@@ -59,8 +59,8 @@ export function ParentWorkspace({ user, onLogout }: ParentWorkspaceProps) {
     try {
       const res = await apiRequest<ParentDashboardData>('/api/parent/dashboard');
       setData(res);
-      if (!selectedNis && res.children.length > 0) {
-        setSelectedNis(res.children[0]!.nis);
+      if (res.children.length > 0) {
+        setSelectedNis((prev) => prev || res.children[0]!.nis);
       }
     } catch (err) {
       setFeedback({
@@ -70,7 +70,7 @@ export function ParentWorkspace({ user, onLogout }: ParentWorkspaceProps) {
     } finally {
       setLoading(false);
     }
-  }, [selectedNis]);
+  }, []);
 
   useEffect(() => {
     loadData();

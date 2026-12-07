@@ -140,13 +140,11 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
     try {
       const res = await apiRequest<StudentDashboardData>('/api/student/dashboard');
       setData(res);
-      if (!selectedScheduleId && res.schedules.length > 0) {
-        setSelectedScheduleId(res.schedules[0]!.id);
+      if (res.schedules.length > 0) {
+        setSelectedScheduleId((prev) => prev || res.schedules[0]!.id);
       }
-      if (!latInput && !lonInput) {
-        setLatInput(String(res.settings.latitude));
-        setLonInput(String(res.settings.longitude));
-      }
+      setLatInput((prev) => prev || String(res.settings.latitude));
+      setLonInput((prev) => prev || String(res.settings.longitude));
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -155,7 +153,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
     } finally {
       setLoading(false);
     }
-  }, [selectedScheduleId, latInput, lonInput]);
+  }, []);
 
   useEffect(() => {
     loadData();

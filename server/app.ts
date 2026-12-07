@@ -2,12 +2,17 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {
+  clearSessionCookie,
   hashPassword,
   LoginRateLimiter,
+  parseCookieValue,
   requireAuth,
+  SESSION_COOKIE_NAME,
+  setSessionCookie,
   signSessionToken,
   verifyConstantTimeSecret,
   verifyPassword,
+  verifySessionToken,
   type AuthenticatedRequest,
 } from './auth.ts';
 import {
@@ -18,6 +23,7 @@ import {
   getQrSessionAsync,
   inferMimeFromFilename,
   isServerlessRuntime,
+  normalizeDb,
   readSafeUploadBufferAsync,
   saveDbAsync,
   saveSafeUploadFileAsync,
@@ -256,13 +262,53 @@ export function createApiApp(): express.Express {
       role: user.role,
     });
 
+    setSessionCookie(req, res, token);
     res.json({ token, user: toPublicUser(db, user) });
+  });
+
+  // Logout (clears HttpOnly session cookie)
+  app.post('/api/auth/logout', (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  // Silent session check for browser refresh persistence (returns 200 to avoid console 401 noise)
+  app.get('/api/auth/session', (req, res) => {
+    const header = req.headers.authorization;
+    let token: string | null = null;
+    if (header && header.startsWith('Bearer ')) {
+      token = header.slice('Bearer '.length).trim();
+    } else {
+      token = parseCookieValue(req.headers.cookie, SESSION_COOKIE_NAME);
+    }
+
+    if (!token) {
+      res.json({ authenticated: false, user: null });
+      return;
+    }
+
+    const payload = verifySessionToken(token);
+    if (!payload) {
+      clearSessionCookie(req, res);
+      res.json({ authenticated: false, user: null });
+      return;
+    }
+
+    const db = getDb();
+    const user = db.users.find((u) => u.id === payload.userId && u.active);
+    if (!user) {
+      clearSessionCookie(req, res);
+      res.json({ authenticated: false, user: null });
+      return;
+    }
+
+    res.json({ authenticated: true, user: toPublicUser(db, user) });
   });
 
   // Current user profile
   app.get('/api/auth/me', requireAuth(), (req: AuthenticatedRequest, res) => {
     const db = getDb();
-    const user = db.users.find((u) => u.id === req.authUser!.userId);
+    const user = db.users.find((u) => u.id === req.authUser!.userId && u.active);
     if (!user) {
       res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
       return;
@@ -1613,6 +1659,80 @@ export function createApiApp(): express.Express {
     res.json({ ok: true, teacher: { ...teacher, name: name.trim(), subRole: computedSubRole } });
   }));
 
+  // Admin: update Teacher
+  app.put('/api/admin/teachers/:id', requireAuth('admin'), asyncHandler(async (req, res) => {
+    const { nip, name, isHomeroom, isPicketOrBk } = (req.body ?? {}) as {
+      nip?: string;
+      name?: string;
+      isHomeroom?: boolean;
+      isPicketOrBk?: boolean;
+    };
+    const db = getDb();
+    const teacher = db.teachers.find((t) => t.id === req.params.id);
+    if (!teacher) {
+      res.status(404).json({ error: 'Data guru tidak ditemukan.' });
+      return;
+    }
+    const user = db.users.find((u) => u.id === teacher.userId);
+    if (!user) {
+      res.status(404).json({ error: 'Akun guru tidak ditemukan.' });
+      return;
+    }
+
+    const nextName = name?.trim() || user.name;
+    const nextNip = nip?.trim() || teacher.nip;
+    if (
+      nextNip.toLowerCase() !== teacher.nip.toLowerCase() &&
+      (db.teachers.some((t) => t.id !== teacher.id && t.nip.toLowerCase() === nextNip.toLowerCase()) ||
+        db.users.some((u) => u.id !== user.id && (u.username.toLowerCase() === nextNip.toLowerCase() || u.nisnOrNip.toLowerCase() === nextNip.toLowerCase())))
+    ) {
+      res.status(409).json({ error: `NIP / ID Guru ${nextNip} sudah digunakan akun lain.` });
+      return;
+    }
+
+    const homeroomFlag = isHomeroom !== undefined ? Boolean(isHomeroom) : teacher.isHomeroom;
+    const picketFlag = isPicketOrBk !== undefined ? Boolean(isPicketOrBk) : teacher.isPicketOrBk;
+    const computedSubRole = [
+      'Guru Mapel',
+      homeroomFlag ? 'Wali Kelas' : null,
+      picketFlag ? 'Guru Piket & BK' : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    teacher.nip = nextNip;
+    teacher.isHomeroom = homeroomFlag;
+    teacher.isPicketOrBk = picketFlag;
+    user.name = nextName;
+    user.username = nextNip;
+    user.nisnOrNip = nextNip;
+    user.subRole = computedSubRole;
+
+    await saveDbAsync(db);
+    res.json({ ok: true, teacher: { ...teacher, name: nextName, subRole: computedSubRole } });
+  }));
+
+  // Admin: delete Teacher
+  app.delete('/api/admin/teachers/:id', requireAuth('admin'), asyncHandler(async (req, res) => {
+    const db = getDb();
+    const idx = db.teachers.findIndex((t) => t.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Data guru tidak ditemukan.' });
+      return;
+    }
+    const teacher = db.teachers[idx]!;
+    db.teachers.splice(idx, 1);
+    db.users = db.users.filter((u) => u.id !== teacher.userId);
+    for (const cls of db.classes) {
+      if (cls.homeroomTeacherId === teacher.id) {
+        cls.homeroomTeacherId = '';
+      }
+    }
+    db.schedules = db.schedules.filter((sc) => sc.teacherId !== teacher.id);
+    await saveDbAsync(db);
+    res.json({ ok: true });
+  }));
+
   // Admin: create Student (reject duplicate NIS/NISN per UC01, require explicit strong passwords)
   app.post('/api/admin/students', requireAuth('admin'), asyncHandler(async (req, res) => {
     const { nis, name, classId, password, parentName, parentUsername, parentPassword, parentPhone } = req.body as {
@@ -1723,6 +1843,72 @@ export function createApiApp(): express.Express {
     res.json({ ok: true, nis: cleanNis });
   }));
 
+  // Admin: update Student
+  app.put('/api/admin/students/:nis', requireAuth('admin'), asyncHandler(async (req, res) => {
+    const { name, classId, parentName } = (req.body ?? {}) as {
+      name?: string;
+      classId?: string;
+      parentName?: string;
+    };
+    const db = getDb();
+    const student = db.students.find((s) => s.nis === req.params.nis);
+    if (!student) {
+      res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
+      return;
+    }
+    if (classId && !db.classes.some((c) => c.id === classId)) {
+      res.status(400).json({ error: 'Kelas yang dipilih tidak valid.' });
+      return;
+    }
+    const user = db.users.find((u) => u.id === student.userId);
+    if (user && name?.trim()) {
+      user.name = name.trim();
+    }
+    if (classId) {
+      student.classId = classId;
+    }
+    if (student.parentId && parentName?.trim()) {
+      const parent = db.parents.find((p) => p.id === student.parentId);
+      const parentUser = parent ? db.users.find((u) => u.id === parent.userId) : undefined;
+      if (parentUser) {
+        parentUser.name = parentName.trim();
+      }
+    }
+    await saveDbAsync(db);
+    res.json({ ok: true });
+  }));
+
+  // Admin: delete Student
+  app.delete('/api/admin/students/:nis', requireAuth('admin'), asyncHandler(async (req, res) => {
+    const db = getDb();
+    const idx = db.students.findIndex((s) => s.nis === req.params.nis);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Data siswa tidak ditemukan.' });
+      return;
+    }
+    const student = db.students[idx]!;
+    db.students.splice(idx, 1);
+    db.users = db.users.filter((u) => u.id !== student.userId);
+    db.attendances = db.attendances.filter((a) => a.nis !== student.nis);
+    db.leaves = db.leaves.filter((l) => l.nis !== student.nis);
+    db.counselings = db.counselings.filter((c) => c.nis !== student.nis);
+    db.submissions = db.submissions.filter((sub) => sub.nis !== student.nis);
+
+    if (student.parentId) {
+      const parent = db.parents.find((p) => p.id === student.parentId);
+      if (parent) {
+        parent.childNisList = parent.childNisList.filter((n) => n !== student.nis);
+        if (parent.childNisList.length === 0) {
+          db.parents = db.parents.filter((p) => p.id !== parent.id);
+          db.users = db.users.filter((u) => u.id !== parent.userId);
+        }
+      }
+    }
+
+    await saveDbAsync(db);
+    res.json({ ok: true });
+  }));
+
   // Admin: create Class
   app.post('/api/admin/classes', requireAuth('admin'), asyncHandler(async (req, res) => {
     const { name, homeroomTeacherId } = req.body as { name?: string; homeroomTeacherId?: string };
@@ -1743,6 +1929,48 @@ export function createApiApp(): express.Express {
     db.classes.push(cls);
     await saveDbAsync(db);
     res.json({ classroom: cls });
+  }));
+
+  // Admin: update Class
+  app.put('/api/admin/classes/:id', requireAuth('admin'), asyncHandler(async (req, res) => {
+    const { name, homeroomTeacherId } = (req.body ?? {}) as { name?: string; homeroomTeacherId?: string };
+    const db = getDb();
+    const cls = db.classes.find((c) => c.id === req.params.id);
+    if (!cls) {
+      res.status(404).json({ error: 'Kelas tidak ditemukan.' });
+      return;
+    }
+    if (!name || !name.trim()) {
+      res.status(400).json({ error: 'Nama kelas wajib diisi.' });
+      return;
+    }
+    if (homeroomTeacherId && !db.teachers.some((t) => t.id === homeroomTeacherId)) {
+      res.status(400).json({ error: 'Wali kelas yang dipilih tidak ditemukan.' });
+      return;
+    }
+    cls.name = name.trim();
+    cls.homeroomTeacherId = homeroomTeacherId || '';
+    await saveDbAsync(db);
+    res.json({ classroom: cls });
+  }));
+
+  // Admin: delete Class
+  app.delete('/api/admin/classes/:id', requireAuth('admin'), asyncHandler(async (req, res) => {
+    const db = getDb();
+    const idx = db.classes.findIndex((c) => c.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Kelas tidak ditemukan.' });
+      return;
+    }
+    const cls = db.classes[idx]!;
+    if (db.students.some((s) => s.classId === cls.id)) {
+      res.status(400).json({ error: 'Masih ada siswa terdaftar di kelas ini. Pindahkan atau hapus siswa terlebih dahulu.' });
+      return;
+    }
+    db.classes.splice(idx, 1);
+    db.schedules = db.schedules.filter((sc) => sc.classId !== cls.id);
+    await saveDbAsync(db);
+    res.json({ ok: true });
   }));
 
   // Admin: create Schedule
@@ -1780,6 +2008,19 @@ export function createApiApp(): express.Express {
     db.schedules.push(schedule);
     await saveDbAsync(db);
     res.json({ schedule });
+  }));
+
+  // Admin: delete Schedule
+  app.delete('/api/admin/schedules/:id', requireAuth('admin'), asyncHandler(async (req, res) => {
+    const db = getDb();
+    const idx = db.schedules.findIndex((sc) => sc.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Jadwal pelajaran tidak ditemukan.' });
+      return;
+    }
+    db.schedules.splice(idx, 1);
+    await saveDbAsync(db);
+    res.json({ ok: true });
   }));
 
   // Admin: update/override an attendance status
@@ -1826,6 +2067,19 @@ export function createApiApp(): express.Express {
     record.note = note?.trim() || `Diperbarui Admin (${new Date().toLocaleTimeString('id-ID')})`;
     await saveDbAsync(db);
     res.json({ record });
+  }));
+
+  // Admin: delete attendance record
+  app.delete('/api/admin/attendance/:id', requireAuth('admin'), asyncHandler(async (req, res) => {
+    const db = getDb();
+    const idx = db.attendances.findIndex((a) => a.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Riwayat presensi tidak ditemukan.' });
+      return;
+    }
+    db.attendances.splice(idx, 1);
+    await saveDbAsync(db);
+    res.json({ ok: true });
   }));
 
   // Admin: record/create new attendance within school radius
@@ -2012,6 +2266,25 @@ export function createApiApp(): express.Express {
     res.json({ task });
   }));
 
+  // Admin or creator Guru: Delete Pre-test or Tugas
+  app.delete('/api/tasks/:id', requireAuth('admin', 'guru'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const idx = db.tasks.findIndex((t) => t.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Tugas atau Pre-test tidak ditemukan.' });
+      return;
+    }
+    const task = db.tasks[idx]!;
+    if (req.authUser!.role === 'guru' && task.createdByUserId !== req.authUser!.userId) {
+      res.status(403).json({ error: 'Anda hanya dapat menghapus tugas/pre-test yang Anda buat.' });
+      return;
+    }
+    db.tasks.splice(idx, 1);
+    db.submissions = db.submissions.filter((sub) => sub.taskId !== task.id);
+    await saveDbAsync(db);
+    res.json({ ok: true });
+  }));
+
   // Admin: reset non-admin user password
   app.post('/api/admin/users/:id/reset-password', requireAuth('admin'), asyncHandler(async (req, res) => {
     const { newPassword } = req.body as { newPassword?: string };
@@ -2028,6 +2301,36 @@ export function createApiApp(): express.Express {
     user.passwordHash = hashPassword(newPassword.trim());
     await saveDbAsync(db);
     res.json({ ok: true });
+  }));
+
+  // Admin: export & restore full database JSON backup
+  app.get('/api/admin/backup', requireAuth('admin'), (_req, res) => {
+    const db = getDb();
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="siakad-backup-${getSchoolTodayYmd()}.json"`,
+    );
+    res.send(JSON.stringify(db, null, 2));
+  });
+
+  app.post('/api/admin/backup/restore', requireAuth('admin'), asyncHandler(async (req, res) => {
+    const { backup } = req.body as { backup?: unknown };
+    if (!backup || typeof backup !== 'object' || Array.isArray(backup)) {
+      res.status(400).json({ error: 'Format berkas cadangan JSON tidak valid.' });
+      return;
+    }
+    const restored = normalizeDb(backup as Parameters<typeof normalizeDb>[0]);
+    await saveDbAsync(restored);
+    res.json({
+      ok: true,
+      counts: {
+        classes: restored.classes.length,
+        teachers: restored.teachers.length,
+        students: restored.students.length,
+        attendances: restored.attendances.length,
+      },
+    });
   }));
 
   // Fallback 404 for unknown /api routes
