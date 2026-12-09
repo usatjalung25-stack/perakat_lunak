@@ -56,6 +56,7 @@ import type {
   AnnouncementItem,
   AttendanceStatus,
   LearningTask,
+  LeaveCategory,
   ParentRecord,
   PasswordResetRequest,
   PortalBranding,
@@ -172,7 +173,7 @@ export function createApiApp(): express.Express {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '8mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   // Baseline security headers (preserve iframe embed compatibility for AI Studio Preview)
   app.use((req, res, next) => {
@@ -941,7 +942,8 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const chosenCategory = category === 'Sakit' || category === 'Keperluan' ? category : 'Izin Keluar';
+    const chosenCategory: LeaveCategory =
+      category === 'Sakit' || category === 'Keperluan' ? category : 'Izin Keluar';
     const days = Number(durationDays ?? 1);
     const cleanReason = sanitizePlainText(reason, 600);
     const targetDate = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : getSchoolTodayYmd();
@@ -1836,7 +1838,10 @@ export function createApiApp(): express.Express {
 
     const teachers = db.teachers.map((t) => {
       const u = db.users.find((usr) => usr.id === t.userId);
-      return { ...t, name: u?.name ?? t.nip, subRole: u?.subRole ?? 'Guru' };
+      const subjects = Array.from(
+        new Set(db.schedules.filter((sc) => sc.teacherId === t.id).map((sc) => sc.subject)),
+      );
+      return { ...t, name: u?.name ?? t.nip, subRole: u?.subRole ?? 'Guru', subjects };
     });
 
     const recaps = db.classes.map((c) => ({

@@ -58,21 +58,21 @@ export function AcademicCrest({
 }
 
 export interface PasswordInputProps extends Omit<React.InputHTMLAttributes<HTMLInputElement>, 'type'> {
-  inputClassName?: string;
+  wrapperClassName?: string;
 }
 
 export function PasswordInput({
-  inputClassName = 'w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[#0F2A4A]',
-  className = '',
+  className = 'w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[#0F2A4A]',
+  wrapperClassName = '',
   ...props
 }: PasswordInputProps) {
   const [visible, setVisible] = useState(false);
   return (
-    <div className={`relative ${className}`}>
+    <div className={`relative ${wrapperClassName}`}>
       <input
         {...props}
         type={visible ? 'text' : 'password'}
-        className={`${inputClassName} pr-10`}
+        className={`${className} pr-10 focus:outline-none focus:ring-2 focus:ring-[#0F2A4A]`}
       />
       <button
         type="button"

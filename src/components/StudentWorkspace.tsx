@@ -196,8 +196,8 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
         const draft = readPretestDraft(user.id, task.id);
         if (draft) {
           if (draft.answers.length > 0) restoredAnswers[task.id] = draft.answers;
-          if (draft.startedAt) restoredStarted[task.id] = draft.startedAt;
-          if (draft.violations.length > 0) restoredViolations[task.id] = draft.violations;
+          if (draft.startedAtMs) restoredStarted[task.id] = draft.startedAtMs;
+          if (draft.violationLog.length > 0) restoredViolations[task.id] = draft.violationLog;
         }
       }
       if (Object.keys(restoredAnswers).length > 0) {
@@ -572,8 +572,10 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
       }));
       writePretestDraft(user.id, taskId, {
         answers: answersRef.current[taskId] ?? [],
-        startedAt: startedAtRef.current[taskId] ?? now,
-        violations: nextLog,
+        startedAtMs: startedAtRef.current[taskId] ?? now,
+        violationCount: nextLog.length,
+        violationLog: nextLog,
+        updatedAtIso: new Date(now).toISOString(),
       });
       setAlarmBanner({
         taskId,
@@ -605,14 +607,16 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
   function handleStartPretest(task: StudentTask) {
     unlockAlarmAudio();
     const existingDraft = readPretestDraft(user.id, task.id);
-    const now = existingDraft?.startedAt ?? Date.now();
+    const now = existingDraft?.startedAtMs ?? Date.now();
     setStartedAtMap((prev) => ({ ...prev, [task.id]: now }));
     const initialAnswers = existingDraft?.answers ?? answersRef.current[task.id] ?? [];
-    const initialViolations = existingDraft?.violations ?? violationsRef.current[task.id] ?? [];
+    const initialViolations = existingDraft?.violationLog ?? violationsRef.current[task.id] ?? [];
     writePretestDraft(user.id, task.id, {
       answers: initialAnswers,
-      startedAt: now,
-      violations: initialViolations,
+      startedAtMs: now,
+      violationCount: initialViolations.length,
+      violationLog: initialViolations,
+      updatedAtIso: new Date(now).toISOString(),
     });
     setRemainingSecsMap((prev) => ({
       ...prev,
@@ -1585,8 +1589,10 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
                                                     setPretestAnswers({ ...pretestAnswers, [task.id]: next });
                                                     writePretestDraft(user.id, task.id, {
                                                       answers: next,
-                                                      startedAt: startedAtMap[task.id] ?? Date.now(),
-                                                      violations,
+                                                      startedAtMs: startedAtMap[task.id] ?? Date.now(),
+                                                      violationCount: violations.length,
+                                                      violationLog: violations,
+                                                      updatedAtIso: new Date().toISOString(),
                                                     });
                                                   }}
                                                 />

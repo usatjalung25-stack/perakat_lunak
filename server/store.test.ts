@@ -585,11 +585,38 @@ test('Security hardening: RBAC, private leave attachments, parent notifications,
 
     const admDashAfter = await fetch(`${baseUrl}/api/admin/dashboard`, { headers: adminHdr });
     const admDashAfterJson = (await admDashAfter.json()) as {
+      persistenceMode: string;
+      teachers: Array<{ id: string; nip: string; subjects?: string[] }>;
       passwordResetRequests: Array<{ identifier: string; status: string }>;
     };
+    assert.equal(admDashAfterJson.persistenceMode, 'tmp-ephemeral');
+    assert.ok(admDashAfterJson.teachers.some((t) => t.nip === '19910202' && t.subjects?.includes('Jaringan Dasar')));
     assert.ok(
       admDashAfterJson.passwordResetRequests.some((r) => r.identifier === '20269901' && r.status === 'Selesai'),
     );
+
+    // 7. Teacher dashboard returns teachers directory (no passwordHash) and students with parentName
+    const tchDashRes = await fetch(`${baseUrl}/api/teacher/dashboard`, {
+      headers: { Authorization: `Bearer ${tchToken}` },
+    });
+    assert.equal(tchDashRes.status, 200);
+    const tchDashJson = (await tchDashRes.json()) as {
+      teachers: Array<{ nip: string; name: string; subjects: string[]; passwordHash?: string }>;
+      students: Array<{ nis: string; parentName: string }>;
+    };
+    assert.equal(tchDashJson.teachers.length, 1);
+    assert.equal(tchDashJson.teachers[0]?.nip, '19910202');
+    assert.equal(tchDashJson.teachers[0]?.passwordHash, undefined);
+    assert.ok(tchDashJson.teachers[0]?.subjects.includes('Jaringan Dasar'));
+    assert.equal(tchDashJson.students[0]?.parentName, 'Ibu Andi');
+
+    // 8. Simulate server restart / cold-start cache reset -> all teacher, student, schedule, and attendance data remains permanent
+    resetStoreCacheForTests();
+    const reloadedDb = await ensureStoreReady();
+    assert.equal(reloadedDb.teachers.length, 1);
+    assert.equal(reloadedDb.students.length, 1);
+    assert.equal(reloadedDb.schedules.length, 1);
+    assert.equal(reloadedDb.attendances.length, 1);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     resetStoreCacheForTests();

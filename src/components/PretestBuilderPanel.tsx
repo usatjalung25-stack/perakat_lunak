@@ -1,8 +1,19 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Clock, FileUp, Plus, Sparkles, Trash2 } from 'lucide-react';
-import { apiRequest, readFileAsBase64 } from '../api/client.ts';
+import { apiRequest, clearDraft, readDraft, readFileAsBase64, writeDraft } from '../api/client.ts';
 import { formatLocalYmd } from '../shared/domain.ts';
 import type { Classroom, PretestQuestion } from '../shared/types.ts';
+
+interface BuilderDraft {
+  taskType: 'tugas' | 'pretest';
+  title: string;
+  subject: string;
+  classId: string;
+  description: string;
+  deadline: string;
+  durationMinutes: string;
+  questions: PretestQuestion[];
+}
 
 interface PretestBuilderPanelProps {
   classes: Classroom[];
@@ -17,16 +28,21 @@ export function PretestBuilderPanel({
   onCreated,
   onError,
 }: PretestBuilderPanelProps) {
-  const [taskType, setTaskType] = useState<'tugas' | 'pretest'>('pretest');
-  const [title, setTitle] = useState('');
-  const [subject, setSubject] = useState('');
-  const [classId, setClassId] = useState('ALL');
-  const [description, setDescription] = useState('');
-  const [deadline, setDeadline] = useState(`${formatLocalYmd()}T23:59`);
-  const [durationMinutes, setDurationMinutes] = useState('15');
-  const [questions, setQuestions] = useState<PretestQuestion[]>([
-    { id: 'q1', prompt: '', options: ['', '', '', ''], correctIndex: 0 },
-  ]);
+  const draftKey = `task_builder_${roleLabel.toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
+  const initialDraft = readDraft<BuilderDraft>(draftKey);
+
+  const [taskType, setTaskType] = useState<'tugas' | 'pretest'>(initialDraft?.taskType ?? 'pretest');
+  const [title, setTitle] = useState(initialDraft?.title ?? '');
+  const [subject, setSubject] = useState(initialDraft?.subject ?? '');
+  const [classId, setClassId] = useState(initialDraft?.classId ?? 'ALL');
+  const [description, setDescription] = useState(initialDraft?.description ?? '');
+  const [deadline, setDeadline] = useState(initialDraft?.deadline ?? `${formatLocalYmd()}T23:59`);
+  const [durationMinutes, setDurationMinutes] = useState(initialDraft?.durationMinutes ?? '15');
+  const [questions, setQuestions] = useState<PretestQuestion[]>(
+    initialDraft?.questions && initialDraft.questions.length > 0
+      ? initialDraft.questions
+      : [{ id: 'q1', prompt: '', options: ['', '', '', ''], correctIndex: 0 }],
+  );
 
   // Material file -> AI question generation state
   const [materialFile, setMaterialFile] = useState<{
@@ -38,6 +54,28 @@ export function PretestBuilderPanel({
   const [questionCount, setQuestionCount] = useState('5');
   const [generating, setGenerating] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    const hasContent =
+      Boolean(title.trim()) ||
+      Boolean(subject.trim()) ||
+      Boolean(description.trim()) ||
+      questions.some((q) => Boolean(q.prompt.trim()));
+    if (!hasContent) {
+      clearDraft(draftKey);
+      return;
+    }
+    writeDraft<BuilderDraft>(draftKey, {
+      taskType,
+      title,
+      subject,
+      classId,
+      description,
+      deadline,
+      durationMinutes,
+      questions,
+    });
+  }, [draftKey, taskType, title, subject, classId, description, deadline, durationMinutes, questions]);
 
   async function handleSelectMaterialFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -121,10 +159,12 @@ export function PretestBuilderPanel({
         }),
       });
 
+      clearDraft(draftKey);
       setTitle('');
       setSubject('');
       setDescription('');
       setMaterialFile(null);
+      setMaterialUploadProgress(0);
       setQuestions([{ id: 'q1', prompt: '', options: ['', '', '', ''], correctIndex: 0 }]);
 
       await onCreated(

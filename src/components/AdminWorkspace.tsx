@@ -66,6 +66,7 @@ interface AdminTeacher {
   subRole: string;
   isHomeroom?: boolean;
   isPicketOrBk?: boolean;
+  subjects?: string[];
 }
 
 interface AdminAttendanceRow extends AttendanceRecord {
@@ -206,6 +207,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
 
   // Directory search & inspection state
   const [teacherSearch, setTeacherSearch] = useState('');
+  const [inspectedTeacherId, setInspectedTeacherId] = useState<string | null>(null);
   const [studentSearch, setStudentSearch] = useState('');
   const [studentClassFilter, setStudentClassFilter] = useState('ALL');
   const [inspectedStudentNis, setInspectedStudentNis] = useState<string | null>(null);
@@ -2480,6 +2482,76 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                     />
                   </div>
                 </div>
+                {inspectedTeacherId && (() => {
+                  const target = data.teachers.find((t) => t.id === inspectedTeacherId);
+                  if (!target) return null;
+                  const teacherSchedules = data.schedules.filter((sc) => sc.teacherId === target.id);
+                  const homeroomClasses = data.classes.filter((c) => c.homeroomTeacherId === target.id);
+                  const createdTasks = data.tasks.filter((tk) => tk.createdByUserId === target.userId);
+                  const createdAnnouncements = (data.announcements ?? []).filter(
+                    (ann) => ann.authorUserId === target.userId,
+                  );
+                  return (
+                    <div className="p-5 bg-slate-50 border-b border-slate-200 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-mono text-slate-500">
+                            NIP {target.nip} · {target.subRole}
+                          </div>
+                          <div className="font-display font-bold text-sm text-slate-900">
+                            Pemeriksaan Data Guru: {target.name}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setInspectedTeacherId(null)}
+                          className="px-3 py-1 text-xs font-semibold border border-slate-300 bg-white rounded hover:bg-slate-100"
+                        >
+                          Tutup
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                        <div className="bg-white border border-slate-200 rounded p-2.5">
+                          <div className="text-slate-500">Jadwal Mengajar</div>
+                          <div className="font-mono font-bold text-base text-[var(--brand-primary,#0F2A4A)]">
+                            {teacherSchedules.length}
+                          </div>
+                        </div>
+                        <div className="bg-white border border-slate-200 rounded p-2.5">
+                          <div className="text-slate-500">Kelas Wali</div>
+                          <div className="font-mono font-bold text-base text-slate-900">
+                            {homeroomClasses.length}
+                          </div>
+                        </div>
+                        <div className="bg-white border border-slate-200 rounded p-2.5">
+                          <div className="text-slate-500">Pre-test &amp; Tugas</div>
+                          <div className="font-mono font-bold text-base text-emerald-700">
+                            {createdTasks.length}
+                          </div>
+                        </div>
+                        <div className="bg-white border border-slate-200 rounded p-2.5">
+                          <div className="text-slate-500">Pengumuman</div>
+                          <div className="font-mono font-bold text-base text-slate-900">
+                            {createdAnnouncements.length}
+                          </div>
+                        </div>
+                      </div>
+                      {teacherSchedules.length > 0 && (
+                        <div className="text-xs text-slate-700 bg-white border border-slate-200 rounded p-3 space-y-1">
+                          <div className="font-semibold text-slate-900">Rincian Jadwal Mengajar:</div>
+                          {teacherSchedules.map((sc) => {
+                            const clsName = data.classes.find((c) => c.id === sc.classId)?.name ?? '-';
+                            return (
+                              <div key={sc.id}>
+                                · {sc.subject} — {clsName} ({sc.dayOfWeek}, {sc.timeSlot}, {sc.room})
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
                 {data.teachers.length === 0 ? (
                   <div className="p-6 text-sm text-slate-500">Belum ada akun guru terdaftar.</div>
                 ) : (
@@ -2581,6 +2653,15 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                                     </>
                                   ) : (
                                     <>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setInspectedTeacherId(inspectedTeacherId === t.id ? null : t.id)
+                                        }
+                                        className="px-2.5 py-1 border border-slate-300 rounded text-xs hover:bg-slate-100"
+                                      >
+                                        {inspectedTeacherId === t.id ? 'Tutup' : 'Periksa'}
+                                      </button>
                                       <button
                                         type="button"
                                         onClick={() => {

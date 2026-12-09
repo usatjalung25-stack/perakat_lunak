@@ -169,7 +169,7 @@ export function StudentQrScanner({ value, onChange, onScanSuccess }: StudentQrSc
             }}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded transition-colors ${
               mode === 'qr'
-                ? 'bg-[#1D4ED8] text-white'
+                ? 'bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white'
                 : 'text-slate-700 hover:bg-slate-100'
             }`}
           >

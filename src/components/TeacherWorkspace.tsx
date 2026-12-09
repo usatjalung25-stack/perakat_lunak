@@ -142,6 +142,7 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
   const [studentClassFilter, setStudentClassFilter] = useState('ALL');
   const [inspectedStudentNis, setInspectedStudentNis] = useState<string | null>(null);
   const [teacherQuery, setTeacherQuery] = useState('');
+  const [inspectedTeacherId, setInspectedTeacherId] = useState<string | null>(null);
 
   // Leave decision state
   const [rejectingLeaveId, setRejectingLeaveId] = useState<string | null>(null);
@@ -1100,6 +1101,60 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
                   </div>
                 </div>
 
+                {inspectedTeacherId && (() => {
+                  const target = (data.teachers ?? []).find((t) => t.id === inspectedTeacherId);
+                  if (!target) return null;
+                  const teacherTasks = data.tasks.filter((tk) => tk.createdByName === target.name);
+                  const teacherAnnouncements = data.announcements.filter(
+                    (ann) => ann.authorName === target.name,
+                  );
+                  const teacherBk = data.counselings.filter((cn) => cn.teacherId === target.id);
+                  return (
+                    <div className="p-6 bg-slate-50 border-b border-slate-200 space-y-3">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div>
+                          <div className="text-xs font-mono text-slate-500">
+                            NIP {target.nip} · {target.subRole}
+                          </div>
+                          <h3 className="font-display font-bold text-base text-slate-900">
+                            Detail Data Guru: {target.name}
+                          </h3>
+                          <div className="text-xs text-slate-600 mt-0.5">
+                            Mapel Diampu: {target.subjects.length > 0 ? target.subjects.join(', ') : '-'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setInspectedTeacherId(null)}
+                          className="px-3 py-1.5 text-xs font-semibold border border-slate-300 bg-white rounded hover:bg-slate-100"
+                        >
+                          Tutup Detail
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
+                        <div className="bg-white border border-slate-200 rounded p-3">
+                          <div className="text-slate-500">Pre-test &amp; Tugas Dibuat</div>
+                          <div className="font-mono font-bold text-base text-[var(--brand-primary,#0F2A4A)]">
+                            {teacherTasks.length}
+                          </div>
+                        </div>
+                        <div className="bg-white border border-slate-200 rounded p-3">
+                          <div className="text-slate-500">Pengumuman Diterbitkan</div>
+                          <div className="font-mono font-bold text-base text-slate-900">
+                            {teacherAnnouncements.length}
+                          </div>
+                        </div>
+                        <div className="bg-white border border-slate-200 rounded p-3">
+                          <div className="text-slate-500">Catatan Pembinaan BK</div>
+                          <div className="font-mono font-bold text-base text-slate-900">
+                            {teacherBk.length}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {filteredDirectoryTeachers.length === 0 ? (
                   <div className="p-6 text-sm text-slate-500">
                     Tidak ada data guru yang sesuai pencarian.
@@ -1113,19 +1168,32 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
                           <th className="px-6 py-3 font-semibold">Nama Lengkap Guru</th>
                           <th className="px-6 py-3 font-semibold">Peran Akademik</th>
                           <th className="px-6 py-3 font-semibold">Mata Pelajaran Diampu</th>
+                          <th className="px-6 py-3 font-semibold text-right">Aksi</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200">
-                        {filteredDirectoryTeachers.map((t) => (
-                          <tr key={t.id} className="hover:bg-slate-50">
-                            <td className="px-6 py-3 font-mono tabular-nums text-slate-600">{t.nip}</td>
-                            <td className="px-6 py-3 font-medium text-slate-900">{t.name}</td>
-                            <td className="px-6 py-3 text-slate-700">{t.subRole}</td>
-                            <td className="px-6 py-3 text-slate-600">
-                              {t.subjects.length > 0 ? t.subjects.join(', ') : '-'}
-                            </td>
-                          </tr>
-                        ))}
+                        {filteredDirectoryTeachers.map((t) => {
+                          const isSelected = inspectedTeacherId === t.id;
+                          return (
+                            <tr key={t.id} className={isSelected ? 'bg-blue-50/50' : 'hover:bg-slate-50'}>
+                              <td className="px-6 py-3 font-mono tabular-nums text-slate-600">{t.nip}</td>
+                              <td className="px-6 py-3 font-medium text-slate-900">{t.name}</td>
+                              <td className="px-6 py-3 text-slate-700">{t.subRole}</td>
+                              <td className="px-6 py-3 text-slate-600">
+                                {t.subjects.length > 0 ? t.subjects.join(', ') : '-'}
+                              </td>
+                              <td className="px-6 py-3 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => setInspectedTeacherId(isSelected ? null : t.id)}
+                                  className="px-3 py-1 text-xs font-semibold border border-slate-300 rounded bg-white hover:bg-slate-100 text-slate-800"
+                                >
+                                  {isSelected ? 'Tutup' : 'Periksa Detail'}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>

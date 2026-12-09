@@ -1,0 +1,43 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: siakad-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-siakad}
+      POSTGRES_USER: ${POSTGRES_USER:-siakad}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Isi POSTGRES_PASSWORD di file .env sebelum menjalankan server}
+    volumes:
+      - siakad_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-siakad} -d ${POSTGRES_DB:-siakad}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  siakad-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: siakad-web
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      SCHOOL_TIMEZONE: ${SCHOOL_TIMEZONE:-Asia/Jakarta}
+      SIAKAD_DATA_DIR: /app/data
+      POSTGRES_URL: postgresql://${POSTGRES_USER:-siakad}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-siakad}?sslmode=disable
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      ADMIN_PASSCODE: ${ADMIN_PASSCODE:-}
+      VITE_GOOGLE_MAPS_API_KEY: ${VITE_GOOGLE_MAPS_API_KEY:-}
+    volumes:
+      - siakad_data:/app/data
+
+volumes:
+  siakad_pgdata:
+  siakad_data:
