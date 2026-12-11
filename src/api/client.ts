@@ -105,6 +105,43 @@ export function clearDraft(key: string): void {
   }
 }
 
+const ADMIN_AUTO_SNAPSHOT_KEY = 'siakad_admin_auto_snapshot_v1';
+
+export interface AdminBrowserSnapshot<T = unknown> {
+  savedAt: string;
+  payload: T;
+}
+
+export function readAdminBrowserSnapshot<T = unknown>(): AdminBrowserSnapshot<T> | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(ADMIN_AUTO_SNAPSHOT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AdminBrowserSnapshot<T>>;
+    if (!parsed || typeof parsed.savedAt !== 'string' || !parsed.payload) {
+      return null;
+    }
+    return {
+      savedAt: parsed.savedAt,
+      payload: parsed.payload,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeAdminBrowserSnapshot<T = unknown>(payload: T): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const savedAt = new Date().toISOString();
+    const record: AdminBrowserSnapshot<T> = { savedAt, payload };
+    window.localStorage.setItem(ADMIN_AUTO_SNAPSHOT_KEY, JSON.stringify(record));
+    return savedAt;
+  } catch {
+    return null;
+  }
+}
+
 export function readStoredTab(userId: string, validTabs: readonly string[], fallbackTab: string): string {
   if (typeof window === 'undefined') return fallbackTab;
   try {

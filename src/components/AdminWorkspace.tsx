@@ -1,7 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cloud,
-  CloudOff,
   AlertTriangle,
   BookOpenCheck,
   Check,
@@ -9,6 +8,7 @@ import {
   Database,
   Download,
   FileText,
+  HardDrive,
   ImagePlus,
   KeyRound,
   LayoutDashboard,
@@ -30,8 +30,10 @@ import {
   downloadAdminBackup,
   downloadAuthenticatedUpload,
   downloadCsv,
+  readAdminBrowserSnapshot,
   readFileAsBase64,
   readStoredTab,
+  writeAdminBrowserSnapshot,
   writeStoredTab,
 } from '../api/client.ts';
 import {
@@ -51,7 +53,10 @@ import type {
   AttendanceRecord,
   AttendanceStatus,
   Classroom,
+  CounselingRecord,
   LearningTask,
+  LeaveRequest,
+  ParentRecord,
   PasswordResetRequest,
   PublicUser,
   ScheduleItem,
@@ -94,6 +99,16 @@ interface AdminTask extends LearningTask {
   submissions: TaskSubmission[];
 }
 
+interface AdminLeaveRow extends LeaveRequest {
+  studentName: string;
+  className: string;
+}
+
+interface AdminCounselingRow extends CounselingRecord {
+  studentName: string;
+  className: string;
+}
+
 interface AdminDashboardData {
   persistenceMode?: 'postgres' | 'redis' | 'local-file' | 'tmp-ephemeral';
   settings: SchoolGeofenceSettings;
@@ -101,8 +116,12 @@ interface AdminDashboardData {
   classes: Classroom[];
   students: AdminStudent[];
   teachers: AdminTeacher[];
+  parents?: ParentRecord[];
   schedules: ScheduleItem[];
   attendances: AdminAttendanceRow[];
+  leaves?: AdminLeaveRow[];
+  counselings?: AdminCounselingRow[];
+  notificationsCount?: number;
   recaps: Array<{ classId: string; className: string; rows: ClassRecapRow[] }>;
   announcements?: AnnouncementItem[];
   tasks: AdminTask[];
@@ -114,7 +133,21 @@ interface AdminWorkspaceProps {
   onLogout: () => void;
 }
 
-const ADMIN_TABS = ['ringkasan', 'radius', 'tampilan', 'tugas', 'master', 'laporan'] as const;
+type DbTableKey =
+  | 'all'
+  | 'settings'
+  | 'classes'
+  | 'teachers'
+  | 'students'
+  | 'schedules'
+  | 'attendances'
+  | 'leaves'
+  | 'counselings'
+  | 'tasks'
+  | 'announcements'
+  | 'resets';
+
+const ADMIN_TABS = ['ringkasan', 'database', 'radius', 'tampilan', 'tugas', 'master', 'laporan'] as const;
 
 export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   const { branding, refreshBranding } = useBranding();
@@ -227,7 +260,19 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   const [studentClassFilter, setStudentClassFilter] = useState('ALL');
   const [inspectedStudentNis, setInspectedStudentNis] = useState<string | null>(null);
 
-  // Firebase Firestore cloud persistence state
+  // Live database viewer & browser mirror backup state (zero extra login required)
+  const [dbTable, setDbTable] = useState<DbTableKey>('all');
+  const [dbSearch, setDbSearch] = useState('');
+  const [dbLastRefreshedAt, setDbLastRefreshedAt] = useState<string>('');
+  const [browserSnapshotSavedAt, setBrowserSnapshotSavedAt] = useState<string | null>(() => {
+    const existing = readAdminBrowserSnapshot<AdminSyncPayload>();
+    return existing ? existing.savedAt : null;
+  });
+  const [restoringBrowserSnapshot, setRestoringBrowserSnapshot] = useState(false);
+  const [showOptionalCloud, setShowOptionalCloud] = useState(false);
+  const browserHydratedRef = useRef<boolean>(false);
+
+  // Firebase Firestore cloud persistence state (optional cross-device sync)
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [firebaseReady, setFirebaseReady] = useState(false);
   const [cloudSyncing, setCloudSyncing] = useState(false);
@@ -241,6 +286,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
     try {
       const res = await apiRequest<AdminDashboardData>('/api/admin/dashboard');
       setData(res);
+      setDbLastRefreshedAt(new Date().toLocaleTimeString('id-ID'));
 
       if (!settingsHydratedRef.current || options?.syncForms) {
         setSchoolName(res.settings.schoolName);
@@ -327,6 +373,93 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       attendances: d.attendances,
     };
   }, []);
+
+  const handleRestoreFromBrowserSnapshot = useCallback(
+    async (silent = false) => {
+      const snapshot = readAdminBrowserSnapshot<AdminSyncPayload>();
+      if (!snapshot) {
+        if (!silent) {
+          setFeedback({
+            type: 'err',
+            text: 'Belum ada cadangan otomatis tersimpan di peramban ini.',
+          });
+        }
+        return false;
+      }
+      setRestoringBrowserSnapshot(true);
+      try {
+        await apiRequest('/api/admin/sync-firestore', {
+          method: 'POST',
+          body: JSON.stringify(snapshot.payload),
+        });
+        await refreshBranding();
+        await loadData({ syncForms: true });
+        if (!silent) {
+          setFeedback({
+            type: 'ok',
+            text: `Data sekolah berhasil dipulihkan dari snapshot peramban (${snapshot.payload.classes.length} kelas, ${snapshot.payload.teachers.length} guru, ${snapshot.payload.students.length} siswa).`,
+          });
+        }
+        return true;
+      } catch (err) {
+        if (!silent) {
+          setFeedback({
+            type: 'err',
+            text: err instanceof Error ? err.message : 'Gagal memulihkan data dari snapshot peramban.',
+          });
+        }
+        return false;
+      } finally {
+        setRestoringBrowserSnapshot(false);
+      }
+    },
+    [loadData, refreshBranding],
+  );
+
+  // Automatic zero-login browser snapshot mirror & recovery on ephemeral serverless resets
+  useEffect(() => {
+    if (!data) return;
+    const payload = buildSyncPayload(data);
+    const hasContent =
+      payload.classes.length > 0 ||
+      payload.teachers.length > 0 ||
+      payload.students.length > 0 ||
+      payload.schedules.length > 0 ||
+      payload.tasks.length > 0 ||
+      payload.announcements.length > 0 ||
+      payload.attendances.length > 0;
+
+    if (!browserHydratedRef.current) {
+      browserHydratedRef.current = true;
+      if (data.persistenceMode === 'tmp-ephemeral' && !hasContent) {
+        const existing = readAdminBrowserSnapshot<AdminSyncPayload>();
+        if (existing) {
+          void handleRestoreFromBrowserSnapshot(true);
+          return;
+        }
+      }
+    }
+
+    const compactSettings = {
+      ...payload.settings,
+      logoUrl:
+        payload.settings.logoUrl?.startsWith('data:') && payload.settings.logoUrl.length > 250000
+          ? ''
+          : payload.settings.logoUrl,
+      heroBackgroundUrl:
+        payload.settings.heroBackgroundUrl?.startsWith('data:') &&
+        payload.settings.heroBackgroundUrl.length > 250000
+          ? ''
+          : payload.settings.heroBackgroundUrl,
+    };
+
+    const savedAt =
+      writeAdminBrowserSnapshot(payload) ??
+      writeAdminBrowserSnapshot({ ...payload, settings: compactSettings });
+    if (savedAt) {
+      setBrowserSnapshotSavedAt(savedAt);
+    }
+  }, [buildSyncPayload, data, handleRestoreFromBrowserSnapshot]);
 
   const handleManualCloudRestore = useCallback(
     async (silentIfEmpty = false) => {
@@ -1144,8 +1277,33 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   const pendingResetCount =
     data?.passwordResetRequests?.filter((r) => r.status === 'Menunggu').length ?? 0;
 
+  const persistenceLabel = useMemo(() => {
+    if (data?.persistenceMode === 'postgres') return 'Database PostgreSQL Permanen';
+    if (data?.persistenceMode === 'redis') return 'Database Cloud Redis Permanen';
+    if (data?.persistenceMode === 'local-file') return 'Database Server Permanen';
+    return 'Database Web + Cadangan Peramban';
+  }, [data?.persistenceMode]);
+
+  const totalDbRecords = useMemo(() => {
+    if (!data) return 0;
+    return (
+      data.classes.length +
+      data.teachers.length +
+      data.students.length +
+      (data.parents?.length ?? 0) +
+      data.schedules.length +
+      data.attendances.length +
+      (data.leaves?.length ?? 0) +
+      (data.counselings?.length ?? 0) +
+      data.tasks.length +
+      (data.announcements?.length ?? 0) +
+      (data.passwordResetRequests?.length ?? 0)
+    );
+  }, [data]);
+
   const navItems: NavItem[] = [
     { id: 'ringkasan', label: 'Dasbor Admin', icon: <LayoutDashboard className="w-4 h-4" /> },
+    { id: 'database', label: 'Database Langsung', icon: <HardDrive className="w-4 h-4" /> },
     { id: 'radius', label: 'Lokasi Maps & Radius', icon: <MapPin className="w-4 h-4" /> },
     { id: 'tampilan', label: 'Tampilan & Logo', icon: <Palette className="w-4 h-4" /> },
     { id: 'tugas', label: 'Pre-test & Kirim Tugas', icon: <BookOpenCheck className="w-4 h-4" /> },
@@ -1223,105 +1381,6 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
         </div>
       ) : (
         <>
-          <div className="mb-5 bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3 no-print">
-            <div className="flex items-start gap-3">
-              <div
-                className={`p-2 rounded-md shrink-0 ${
-                  firebaseUser
-                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                    : 'bg-slate-100 text-slate-700 border border-slate-200'
-                }`}
-              >
-                {firebaseUser ? (
-                  <Cloud className="w-4 h-4" aria-hidden="true" />
-                ) : (
-                  <CloudOff className="w-4 h-4" aria-hidden="true" />
-                )}
-              </div>
-              <div className="text-xs">
-                <div className="font-semibold text-slate-900 flex flex-wrap items-center gap-2">
-                  <span>Database Cloud Firebase Firestore</span>
-                  {firebaseUser ? (
-                    <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-medium">
-                      {cloudSyncing ? 'Menyimpan...' : 'Tersinkron Otomatis'}
-                    </span>
-                  ) : (
-                    <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-medium">
-                      Belum Dihubungkan
-                    </span>
-                  )}
-                </div>
-                <p className="text-slate-600 mt-0.5">
-                  {firebaseUser ? (
-                    <>
-                      Terhubung sebagai <strong className="text-slate-800">{firebaseUser.email}</strong>
-                      {cloudLastSyncAt ? ` · Sinkronisasi terakhir ${cloudLastSyncAt}` : ''} — seluruh perubahan kelas, guru, siswa, jadwal, pengaturan, pengumuman, tugas, dan presensi tersimpan otomatis.
-                    </>
-                  ) : (
-                    'Hubungkan akun Google Admin agar seluruh hasil perubahan admin tersimpan permanen ke database Firestore dan dapat dipulihkan kapan saja.'
-                  )}
-                </p>
-                {cloudError && (
-                  <p className="text-red-700 mt-1 font-medium">
-                    Gangguan sinkronisasi Firestore: {cloudError}
-                  </p>
-                )}
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {!firebaseUser ? (
-                <button
-                  type="button"
-                  disabled={!firebaseReady || cloudSyncing}
-                  onClick={async () => {
-                    setCloudError(null);
-                    try {
-                      await signInWithGoogleForFirebase();
-                    } catch (err) {
-                      setCloudError(
-                        err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.',
-                      );
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white hover:opacity-90 disabled:opacity-50"
-                >
-                  <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Hubungkan Google &amp; Simpan ke Firestore</span>
-                </button>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    disabled={cloudSyncing}
-                    onClick={() => void handleManualCloudPush()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white hover:opacity-90 disabled:opacity-50"
-                  >
-                    <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>{cloudSyncing ? 'Menyimpan...' : 'Simpan ke Firestore'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={cloudSyncing}
-                    onClick={() => void handleManualCloudRestore(false)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50"
-                  >
-                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Muat dari Firestore</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={cloudSyncing}
-                    onClick={() => void signOutFromFirebase()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50"
-                  >
-                    <span>Putuskan</span>
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-
           {activeTab === 'ringkasan' && (
             <div className="space-y-6">
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1344,9 +1403,9 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                   </div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-lg p-4">
-                  <div className="text-xs text-slate-500">Pre-test &amp; Tugas</div>
+                  <div className="text-xs text-slate-500">Rekaman Database Web</div>
                   <div className="mt-1 text-2xl font-display font-bold font-mono tabular-nums text-emerald-700">
-                    {data.tasks.length}
+                    {totalDbRecords}
                   </div>
                 </div>
               </div>
@@ -1356,6 +1415,9 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                   <h2 className="font-display font-semibold text-base text-slate-900">
                     {data.settings.schoolName}
                   </h2>
+                  <p className="text-xs text-slate-600 mt-1">
+                    {persistenceLabel} · Tersimpan otomatis tanpa login tambahan
+                  </p>
                   <p className="text-xs text-slate-500 mt-1">
                     Titik Koordinat Sekolah:{' '}
                     <span className="font-mono tabular-nums text-slate-800">
@@ -1368,13 +1430,23 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                     · Mode Ketat: {data.settings.strictGeofence ? 'Aktif' : 'Nonaktif'}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('radius')}
-                  className="px-4 py-2 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white rounded-md"
-                >
-                  Atur Lokasi Maps &amp; Radius
-                </button>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('database')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 rounded-md"
+                  >
+                    <HardDrive className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Lihat Database Langsung</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('radius')}
+                    className="px-4 py-2 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white rounded-md"
+                  >
+                    Atur Lokasi Maps &amp; Radius
+                  </button>
+                </div>
               </section>
 
               <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
@@ -1419,6 +1491,918 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
               </section>
             </div>
           )}
+
+          {activeTab === 'database' && (() => {
+            const q = dbSearch.trim().toLowerCase();
+            const matchText = (...parts: Array<string | number | boolean | undefined | null>) => {
+              if (!q) return true;
+              return parts.some((p) => String(p ?? '').toLowerCase().includes(q));
+            };
+
+            const leavesList = data.leaves ?? [];
+            const counselingsList = data.counselings ?? [];
+            const announcementsList = data.announcements ?? [];
+            const resetsList = data.passwordResetRequests ?? [];
+
+            const settingsRows = [
+              { key: 'Nama Sekolah', value: data.settings.schoolName, category: 'Identitas' },
+              { key: 'Tahun Akademik', value: data.settings.academicTerm, category: 'Identitas' },
+              { key: 'Judul Portal', value: data.settings.portalTitle, category: 'Tampilan' },
+              { key: 'Headline Beranda', value: data.settings.heroHeadline, category: 'Tampilan' },
+              {
+                key: 'Koordinat GPS Sekolah',
+                value: `${data.settings.latitude}, ${data.settings.longitude}`,
+                category: 'Lokasi Presensi',
+              },
+              {
+                key: 'Radius Presensi',
+                value: `${data.settings.radiusMeters} meter`,
+                category: 'Lokasi Presensi',
+              },
+              {
+                key: 'Kunci Radius Ketat',
+                value: data.settings.strictGeofence ? 'Aktif' : 'Nonaktif',
+                category: 'Lokasi Presensi',
+              },
+              { key: 'Warna Utama', value: data.settings.primaryColor, category: 'Tampilan' },
+              { key: 'Warna Bilah Samping', value: data.settings.sidebarColor, category: 'Tampilan' },
+              {
+                key: 'Warna Latar Halaman',
+                value: data.settings.pageBackgroundColor || '#F4F6F9',
+                category: 'Tampilan',
+              },
+              {
+                key: 'Terakhir Diperbarui',
+                value: `${data.settings.updatedBy || 'Admin'} · ${new Date(data.settings.updatedAt).toLocaleString('id-ID')}`,
+                category: 'Audit',
+              },
+            ];
+
+            const overviewRows: Array<{
+              key: DbTableKey;
+              label: string;
+              count: number;
+              sample: string;
+            }> = [
+              {
+                key: 'settings',
+                label: 'Pengaturan Sekolah & Tampilan',
+                count: settingsRows.length,
+                sample: `${data.settings.schoolName} · Radius ${data.settings.radiusMeters} m`,
+              },
+              {
+                key: 'classes',
+                label: 'Kelas',
+                count: data.classes.length,
+                sample: data.classes[0]?.name || 'Belum ada data',
+              },
+              {
+                key: 'teachers',
+                label: 'Guru, Wali Kelas & BK',
+                count: data.teachers.length,
+                sample: data.teachers[0] ? `${data.teachers[0].name} (${data.teachers[0].nip})` : 'Belum ada data',
+              },
+              {
+                key: 'students',
+                label: 'Siswa & Orang Tua',
+                count: data.students.length,
+                sample: data.students[0] ? `${data.students[0].name} · ${data.students[0].className}` : 'Belum ada data',
+              },
+              {
+                key: 'schedules',
+                label: 'Jadwal Pelajaran',
+                count: data.schedules.length,
+                sample: data.schedules[0]
+                  ? `${data.schedules[0].subject} (${data.schedules[0].dayOfWeek})`
+                  : 'Belum ada data',
+              },
+              {
+                key: 'attendances',
+                label: 'Riwayat Presensi',
+                count: data.attendances.length,
+                sample: data.attendances[0]
+                  ? `${data.attendances[0].studentName} · ${data.attendances[0].status}`
+                  : 'Belum ada data',
+              },
+              {
+                key: 'leaves',
+                label: 'Perizinan Siswa',
+                count: leavesList.length,
+                sample: leavesList[0]
+                  ? `${leavesList[0].studentName} · ${leavesList[0].category} (${leavesList[0].status})`
+                  : 'Belum ada data',
+              },
+              {
+                key: 'counselings',
+                label: 'Pembinaan BK',
+                count: counselingsList.length,
+                sample: counselingsList[0]
+                  ? `${counselingsList[0].studentName} · ${counselingsList[0].date}`
+                  : 'Belum ada data',
+              },
+              {
+                key: 'tasks',
+                label: 'Tugas & Pre-test',
+                count: data.tasks.length,
+                sample: data.tasks[0] ? `${data.tasks[0].title} (${data.tasks[0].subject})` : 'Belum ada data',
+              },
+              {
+                key: 'announcements',
+                label: 'Pengumuman Sekolah',
+                count: announcementsList.length,
+                sample: announcementsList[0]?.title || 'Belum ada data',
+              },
+              {
+                key: 'resets',
+                label: 'Permintaan Reset Sandi',
+                count: resetsList.length,
+                sample: resetsList[0]
+                  ? `${resetsList[0].identifier} (${resetsList[0].status})`
+                  : 'Belum ada data',
+              },
+            ];
+
+            const tableFilters: Array<{ key: DbTableKey; label: string; count?: number }> = [
+              { key: 'all', label: 'Semua Tabel' },
+              { key: 'settings', label: 'Pengaturan', count: settingsRows.length },
+              { key: 'classes', label: 'Kelas', count: data.classes.length },
+              { key: 'teachers', label: 'Guru', count: data.teachers.length },
+              { key: 'students', label: 'Siswa & Ortu', count: data.students.length },
+              { key: 'schedules', label: 'Jadwal', count: data.schedules.length },
+              { key: 'attendances', label: 'Presensi', count: data.attendances.length },
+              { key: 'leaves', label: 'Perizinan', count: leavesList.length },
+              { key: 'counselings', label: 'Pembinaan BK', count: counselingsList.length },
+              { key: 'tasks', label: 'Tugas & Pre-test', count: data.tasks.length },
+              { key: 'announcements', label: 'Pengumuman', count: announcementsList.length },
+              { key: 'resets', label: 'Reset Sandi', count: resetsList.length },
+            ];
+
+            return (
+              <div className="space-y-6">
+                <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200">
+                    <div>
+                      <h2 className="font-display font-semibold text-base text-slate-900">
+                        Database Langsung Web
+                      </h2>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Seluruh perubahan Admin tersimpan otomatis langsung di web tanpa login tambahan. Pilih tabel di bawah untuk melihat isi database secara langsung.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void loadData()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 rounded-md"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Muat Ulang Live</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleExportBackup}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white rounded-md"
+                      >
+                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Unduh Cadangan JSON</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div className="border border-slate-200 rounded-lg p-4 bg-slate-50/50">
+                      <div className="text-xs text-slate-500">Mode Penyimpanan</div>
+                      <div className="mt-1 text-sm font-semibold text-slate-900">{persistenceLabel}</div>
+                      <div className="mt-0.5 text-xs text-emerald-700 font-medium">
+                        Auto-save aktif tanpa login Google
+                      </div>
+                    </div>
+                    <div className="border border-slate-200 rounded-lg p-4 bg-slate-50/50">
+                      <div className="text-xs text-slate-500">Total Rekaman Database</div>
+                      <div className="mt-1 text-2xl font-display font-bold font-mono tabular-nums text-slate-900">
+                        {totalDbRecords}
+                      </div>
+                      <div className="mt-0.5 text-xs text-slate-500">
+                        Tersebar di 11 tabel aktif
+                      </div>
+                    </div>
+                    <div className="border border-slate-200 rounded-lg p-4 bg-slate-50/50">
+                      <div className="text-xs text-slate-500">Terakhir Dimuat dari Server</div>
+                      <div className="mt-1 text-lg font-display font-bold font-mono tabular-nums text-[var(--brand-primary,#0F2A4A)]">
+                        {dbLastRefreshedAt || '-'}
+                      </div>
+                      <div className="mt-0.5 text-xs text-slate-500">
+                        Notifikasi tercatat: <span className="font-mono tabular-nums">{data.notificationsCount ?? 0}</span>
+                      </div>
+                    </div>
+                    <div className="border border-slate-200 rounded-lg p-4 bg-slate-50/50">
+                      <div className="text-xs text-slate-500">Cadangan Peramban Otomatis</div>
+                      <div className="mt-1 text-lg font-display font-bold font-mono tabular-nums text-slate-900">
+                        {browserSnapshotSavedAt
+                          ? new Date(browserSnapshotSavedAt).toLocaleTimeString('id-ID')
+                          : 'Aktif'}
+                      </div>
+                      {browserSnapshotSavedAt && (
+                        <button
+                          type="button"
+                          disabled={restoringBrowserSnapshot}
+                          onClick={() => void handleRestoreFromBrowserSnapshot(false)}
+                          className="mt-1 text-xs font-semibold text-[var(--brand-primary,#0F2A4A)] hover:underline disabled:opacity-50"
+                        >
+                          {restoringBrowserSnapshot ? 'Memulihkan...' : 'Pulihkan Snapshot Browser'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </section>
+
+                <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="p-5 border-b border-slate-200 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="relative w-full sm:max-w-sm">
+                        <Search
+                          className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                          aria-hidden="true"
+                        />
+                        <input
+                          type="search"
+                          value={dbSearch}
+                          onChange={(e) => setDbSearch(e.target.value)}
+                          placeholder="Cari nama, NISN, NIP, kelas, mapel, atau tanggal..."
+                          aria-label="Cari isi database langsung"
+                          className="w-full pl-9 pr-8 py-2 text-xs border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary,#0F2A4A)]"
+                        />
+                        {dbSearch && (
+                          <button
+                            type="button"
+                            onClick={() => setDbSearch('')}
+                            aria-label="Bersihkan pencarian"
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        Menampilkan data langsung dari server web
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Pilih tabel database">
+                      {tableFilters.map((item) => {
+                        const active = dbTable === item.key;
+                        return (
+                          <button
+                            key={item.key}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            onClick={() => setDbTable(item.key)}
+                            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                              active
+                                ? 'bg-[var(--brand-primary,#0F2A4A)] text-white'
+                                : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            {item.label}
+                            {typeof item.count === 'number' ? (
+                              <span
+                                className={`ml-1.5 font-mono tabular-nums ${
+                                  active ? 'text-slate-200' : 'text-slate-500'
+                                }`}
+                              >
+                                ({item.count})
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {dbTable === 'all' && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm text-left">
+                        <thead className="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                          <tr>
+                            <th className="px-6 py-3 font-semibold">Tabel Database</th>
+                            <th className="px-6 py-3 font-semibold text-right">Jumlah Rekaman</th>
+                            <th className="px-6 py-3 font-semibold">Ringkasan Data Terbaru</th>
+                            <th className="px-6 py-3 font-semibold text-right">Inspeksi</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {overviewRows
+                            .filter((row) => matchText(row.label, row.sample))
+                            .map((row) => (
+                              <tr key={row.key} className="hover:bg-slate-50">
+                                <td className="px-6 py-3 font-medium text-slate-900">{row.label}</td>
+                                <td className="px-6 py-3 text-right font-mono tabular-nums text-slate-800 font-semibold">
+                                  {row.count}
+                                </td>
+                                <td className="px-6 py-3 text-xs text-slate-600">{row.sample}</td>
+                                <td className="px-6 py-3 text-right">
+                                  <button
+                                    type="button"
+                                    onClick={() => setDbTable(row.key)}
+                                    className="px-3 py-1.5 text-xs font-semibold border border-slate-300 rounded-md bg-white hover:bg-slate-50 text-slate-800"
+                                  >
+                                    Buka Tabel
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {dbTable === 'settings' && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm text-left">
+                        <thead className="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                          <tr>
+                            <th className="px-6 py-3 font-semibold">Parameter</th>
+                            <th className="px-6 py-3 font-semibold">Kategori</th>
+                            <th className="px-6 py-3 font-semibold">Nilai Tersimpan</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {settingsRows
+                            .filter((r) => matchText(r.key, r.category, r.value))
+                            .map((row) => (
+                              <tr key={row.key} className="hover:bg-slate-50">
+                                <td className="px-6 py-3 font-medium text-slate-900">{row.key}</td>
+                                <td className="px-6 py-3 text-xs text-slate-500">{row.category}</td>
+                                <td className="px-6 py-3 font-mono tabular-nums text-xs text-slate-800 break-all">
+                                  {row.value}
+                                </td>
+                              </tr>
+                            ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {dbTable === 'classes' && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm text-left">
+                        <thead className="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                          <tr>
+                            <th className="px-6 py-3 font-semibold">ID Kelas</th>
+                            <th className="px-6 py-3 font-semibold">Nama Kelas</th>
+                            <th className="px-6 py-3 font-semibold">Wali Kelas</th>
+                            <th className="px-6 py-3 font-semibold text-right">Jumlah Siswa</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {data.classes
+                            .map((c) => {
+                              const homeroom = data.teachers.find((t) => t.id === c.homeroomTeacherId);
+                              const stuCount = data.students.filter((s) => s.classId === c.id).length;
+                              return { ...c, homeroomName: homeroom?.name ?? '-', stuCount };
+                            })
+                            .filter((c) => matchText(c.id, c.name, c.homeroomName))
+                            .map((c) => (
+                              <tr key={c.id} className="hover:bg-slate-50">
+                                <td className="px-6 py-3 font-mono tabular-nums text-xs text-slate-600">{c.id}</td>
+                                <td className="px-6 py-3 font-medium text-slate-900">{c.name}</td>
+                                <td className="px-6 py-3 text-slate-600">{c.homeroomName}</td>
+                                <td className="px-6 py-3 text-right font-mono tabular-nums text-slate-800">
+                                  {c.stuCount}
+                                </td>
+                              </tr>
+                            ))}
+                          {data.classes.length === 0 && (
+                            <tr>
+                              <td colSpan={4} className="px-6 py-6 text-center text-xs text-slate-500">
+                                Belum ada data kelas tersimpan.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {dbTable === 'teachers' && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm text-left">
+                        <thead className="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                          <tr>
+                            <th className="px-6 py-3 font-semibold">NIP / ID</th>
+                            <th className="px-6 py-3 font-semibold">Nama Guru</th>
+                            <th className="px-6 py-3 font-semibold">Peran</th>
+                            <th className="px-6 py-3 font-semibold">Mata Pelajaran</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {data.teachers
+                            .filter((t) =>
+                              matchText(t.id, t.nip, t.name, t.subRole, t.subjects?.join(', ')),
+                            )
+                            .map((t) => (
+                              <tr key={t.id} className="hover:bg-slate-50">
+                                <td className="px-6 py-3 font-mono tabular-nums text-xs text-slate-600">{t.nip}</td>
+                                <td className="px-6 py-3 font-medium text-slate-900">{t.name}</td>
+                                <td className="px-6 py-3 text-xs text-slate-600">{t.subRole}</td>
+                                <td className="px-6 py-3 text-xs text-slate-600">
+                                  {t.subjects && t.subjects.length > 0 ? t.subjects.join(', ') : '-'}
+                                </td>
+                              </tr>
+                            ))}
+                          {data.teachers.length === 0 && (
+                            <tr>
+                              <td colSpan={4} className="px-6 py-6 text-center text-xs text-slate-500">
+                                Belum ada data guru tersimpan.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {dbTable === 'students' && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm text-left">
+                        <thead className="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                          <tr>
+                            <th className="px-6 py-3 font-semibold">NISN</th>
+                            <th className="px-6 py-3 font-semibold">Nama Siswa</th>
+                            <th className="px-6 py-3 font-semibold">Kelas</th>
+                            <th className="px-6 py-3 font-semibold">Orang Tua / Wali</th>
+                            <th className="px-6 py-3 font-semibold">Akun Ortu</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {data.students
+                            .filter((s) =>
+                              matchText(s.nis, s.name, s.className, s.parentName, s.parentUsername),
+                            )
+                            .map((s) => (
+                              <tr key={s.nis} className="hover:bg-slate-50">
+                                <td className="px-6 py-3 font-mono tabular-nums text-xs text-slate-600">{s.nis}</td>
+                                <td className="px-6 py-3 font-medium text-slate-900">{s.name}</td>
+                                <td className="px-6 py-3 text-slate-600">{s.className}</td>
+                                <td className="px-6 py-3 text-slate-600">{s.parentName}</td>
+                                <td className="px-6 py-3 font-mono tabular-nums text-xs text-slate-600">
+                                  {s.parentUsername || '-'}
+                                </td>
+                              </tr>
+                            ))}
+                          {data.students.length === 0 && (
+                            <tr>
+                              <td colSpan={5} className="px-6 py-6 text-center text-xs text-slate-500">
+                                Belum ada data siswa tersimpan.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {dbTable === 'schedules' && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm text-left">
+                        <thead className="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                          <tr>
+                            <th className="px-6 py-3 font-semibold">Hari &amp; Jam</th>
+                            <th className="px-6 py-3 font-semibold">Mata Pelajaran</th>
+                            <th className="px-6 py-3 font-semibold">Kelas</th>
+                            <th className="px-6 py-3 font-semibold">Guru</th>
+                            <th className="px-6 py-3 font-semibold">Ruang</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {data.schedules
+                            .map((sc) => {
+                              const cls = data.classes.find((c) => c.id === sc.classId);
+                              const tch = data.teachers.find((t) => t.id === sc.teacherId);
+                              return {
+                                ...sc,
+                                className: cls?.name ?? sc.classId,
+                                teacherName: tch?.name ?? sc.teacherId,
+                              };
+                            })
+                            .filter((sc) =>
+                              matchText(sc.dayOfWeek, sc.timeSlot, sc.subject, sc.className, sc.teacherName, sc.room),
+                            )
+                            .map((sc) => (
+                              <tr key={sc.id} className="hover:bg-slate-50">
+                                <td className="px-6 py-3 font-mono tabular-nums text-xs text-slate-700">
+                                  {sc.dayOfWeek} · {sc.timeSlot}
+                                </td>
+                                <td className="px-6 py-3 font-medium text-slate-900">{sc.subject}</td>
+                                <td className="px-6 py-3 text-slate-600">{sc.className}</td>
+                                <td className="px-6 py-3 text-slate-600">{sc.teacherName}</td>
+                                <td className="px-6 py-3 text-xs text-slate-600">{sc.room}</td>
+                              </tr>
+                            ))}
+                          {data.schedules.length === 0 && (
+                            <tr>
+                              <td colSpan={5} className="px-6 py-6 text-center text-xs text-slate-500">
+                                Belum ada jadwal pelajaran tersimpan.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {dbTable === 'attendances' && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm text-left">
+                        <thead className="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                          <tr>
+                            <th className="px-6 py-3 font-semibold">Tanggal</th>
+                            <th className="px-6 py-3 font-semibold">Siswa (NISN)</th>
+                            <th className="px-6 py-3 font-semibold">Kelas</th>
+                            <th className="px-6 py-3 font-semibold">Mapel</th>
+                            <th className="px-6 py-3 font-semibold">Status</th>
+                            <th className="px-6 py-3 font-semibold">Metode / Jarak</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {data.attendances
+                            .filter((att) =>
+                              matchText(att.date, att.studentName, att.nis, att.className, att.subject, att.status),
+                            )
+                            .slice(0, 150)
+                            .map((att) => (
+                              <tr key={att.id} className="hover:bg-slate-50">
+                                <td className="px-6 py-3 font-mono tabular-nums text-xs text-slate-600">{att.date}</td>
+                                <td className="px-6 py-3 font-medium text-slate-900">
+                                  {att.studentName}{' '}
+                                  <span className="font-mono tabular-nums text-xs text-slate-500">({att.nis})</span>
+                                </td>
+                                <td className="px-6 py-3 text-slate-600">{att.className}</td>
+                                <td className="px-6 py-3 text-slate-600">{att.subject}</td>
+                                <td className="px-6 py-3">
+                                  <StatusTag status={att.status} />
+                                </td>
+                                <td className="px-6 py-3 font-mono tabular-nums text-xs text-slate-600">
+                                  {att.verificationMethod || 'manual'}
+                                  {typeof att.distanceMeters === 'number' ? ` · ${att.distanceMeters} m` : ''}
+                                </td>
+                              </tr>
+                            ))}
+                          {data.attendances.length === 0 && (
+                            <tr>
+                              <td colSpan={6} className="px-6 py-6 text-center text-xs text-slate-500">
+                                Belum ada riwayat presensi tersimpan.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {dbTable === 'leaves' && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm text-left">
+                        <thead className="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                          <tr>
+                            <th className="px-6 py-3 font-semibold">Tanggal</th>
+                            <th className="px-6 py-3 font-semibold">Siswa</th>
+                            <th className="px-6 py-3 font-semibold">Kategori</th>
+                            <th className="px-6 py-3 font-semibold">Status</th>
+                            <th className="px-6 py-3 font-semibold">Alasan</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {leavesList
+                            .filter((lv) =>
+                              matchText(lv.date, lv.studentName, lv.nis, lv.className, lv.category, lv.status, lv.reason),
+                            )
+                            .map((lv) => (
+                              <tr key={lv.id} className="hover:bg-slate-50">
+                                <td className="px-6 py-3 font-mono tabular-nums text-xs text-slate-600">
+                                  {lv.date} ({lv.durationDays} hr)
+                                </td>
+                                <td className="px-6 py-3 font-medium text-slate-900">
+                                  {lv.studentName}{' '}
+                                  <span className="text-xs text-slate-500">· {lv.className}</span>
+                                </td>
+                                <td className="px-6 py-3 text-xs text-slate-700">{lv.category}</td>
+                                <td className="px-6 py-3">
+                                  <StatusTag status={lv.status} />
+                                </td>
+                                <td className="px-6 py-3 text-xs text-slate-600 max-w-xs truncate">{lv.reason}</td>
+                              </tr>
+                            ))}
+                          {leavesList.length === 0 && (
+                            <tr>
+                              <td colSpan={5} className="px-6 py-6 text-center text-xs text-slate-500">
+                                Belum ada pengajuan izin siswa.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {dbTable === 'counselings' && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm text-left">
+                        <thead className="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                          <tr>
+                            <th className="px-6 py-3 font-semibold">Tanggal</th>
+                            <th className="px-6 py-3 font-semibold">Siswa</th>
+                            <th className="px-6 py-3 font-semibold">Guru BK</th>
+                            <th className="px-6 py-3 font-semibold text-right">Alpa</th>
+                            <th className="px-6 py-3 font-semibold">Catatan &amp; Tindak Lanjut</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {counselingsList
+                            .filter((bk) =>
+                              matchText(bk.date, bk.studentName, bk.nis, bk.teacherName, bk.note, bk.followUpAction),
+                            )
+                            .map((bk) => (
+                              <tr key={bk.id} className="hover:bg-slate-50">
+                                <td className="px-6 py-3 font-mono tabular-nums text-xs text-slate-600">{bk.date}</td>
+                                <td className="px-6 py-3 font-medium text-slate-900">
+                                  {bk.studentName}{' '}
+                                  <span className="text-xs text-slate-500">· {bk.className}</span>
+                                </td>
+                                <td className="px-6 py-3 text-slate-600">{bk.teacherName}</td>
+                                <td className="px-6 py-3 text-right font-mono tabular-nums text-red-700 font-semibold">
+                                  {bk.alpaCountAtTime}
+                                </td>
+                                <td className="px-6 py-3 text-xs text-slate-600">
+                                  <div className="text-slate-900 font-medium">{bk.note}</div>
+                                  <div className="text-slate-500">{bk.followUpAction}</div>
+                                </td>
+                              </tr>
+                            ))}
+                          {counselingsList.length === 0 && (
+                            <tr>
+                              <td colSpan={5} className="px-6 py-6 text-center text-xs text-slate-500">
+                                Belum ada catatan pembinaan BK.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {dbTable === 'tasks' && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm text-left">
+                        <thead className="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                          <tr>
+                            <th className="px-6 py-3 font-semibold">Judul</th>
+                            <th className="px-6 py-3 font-semibold">Jenis</th>
+                            <th className="px-6 py-3 font-semibold">Mapel &amp; Kelas</th>
+                            <th className="px-6 py-3 font-semibold">Tenggat</th>
+                            <th className="px-6 py-3 font-semibold text-right">Pengumpulan</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {data.tasks
+                            .filter((tk) => matchText(tk.title, tk.type, tk.subject, tk.createdByName))
+                            .map((tk) => {
+                              const targetClass =
+                                tk.classId === 'ALL'
+                                  ? 'Semua Kelas'
+                                  : (data.classes.find((c) => c.id === tk.classId)?.name ?? tk.classId);
+                              return (
+                                <tr key={tk.id} className="hover:bg-slate-50">
+                                  <td className="px-6 py-3 font-medium text-slate-900">{tk.title}</td>
+                                  <td className="px-6 py-3 text-xs text-slate-700">
+                                    {tk.type === 'pretest' ? 'Pre-test' : 'Tugas'}
+                                  </td>
+                                  <td className="px-6 py-3 text-xs text-slate-600">
+                                    {tk.subject} · {targetClass}
+                                  </td>
+                                  <td className="px-6 py-3 font-mono tabular-nums text-xs text-slate-600">
+                                    {tk.deadline.replace('T', ' ')}
+                                  </td>
+                                  <td className="px-6 py-3 text-right font-mono tabular-nums text-slate-800 font-semibold">
+                                    {tk.submissions.length}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          {data.tasks.length === 0 && (
+                            <tr>
+                              <td colSpan={5} className="px-6 py-6 text-center text-xs text-slate-500">
+                                Belum ada tugas atau pre-test tersimpan.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {dbTable === 'announcements' && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm text-left">
+                        <thead className="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                          <tr>
+                            <th className="px-6 py-3 font-semibold">Tanggal</th>
+                            <th className="px-6 py-3 font-semibold">Judul Pengumuman</th>
+                            <th className="px-6 py-3 font-semibold">Kategori</th>
+                            <th className="px-6 py-3 font-semibold">Target</th>
+                            <th className="px-6 py-3 font-semibold">Penulis</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {announcementsList
+                            .filter((an) => matchText(an.title, an.content, an.category, an.authorName))
+                            .map((an) => (
+                              <tr key={an.id} className="hover:bg-slate-50">
+                                <td className="px-6 py-3 font-mono tabular-nums text-xs text-slate-600">
+                                  {new Date(an.createdAt).toLocaleDateString('id-ID')}
+                                </td>
+                                <td className="px-6 py-3 font-medium text-slate-900">{an.title}</td>
+                                <td className="px-6 py-3 text-xs text-slate-600">{an.category}</td>
+                                <td className="px-6 py-3 text-xs text-slate-600">
+                                  {an.classId === 'ALL'
+                                    ? 'Semua Kelas'
+                                    : (data.classes.find((c) => c.id === an.classId)?.name ?? an.classId)}
+                                </td>
+                                <td className="px-6 py-3 text-xs text-slate-600">{an.authorName}</td>
+                              </tr>
+                            ))}
+                          {announcementsList.length === 0 && (
+                            <tr>
+                              <td colSpan={5} className="px-6 py-6 text-center text-xs text-slate-500">
+                                Belum ada pengumuman tersimpan.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {dbTable === 'resets' && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm text-left">
+                        <thead className="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                          <tr>
+                            <th className="px-6 py-3 font-semibold">Waktu Permintaan</th>
+                            <th className="px-6 py-3 font-semibold">NISN / NIP / Akun</th>
+                            <th className="px-6 py-3 font-semibold">Peran</th>
+                            <th className="px-6 py-3 font-semibold">Status</th>
+                            <th className="px-6 py-3 font-semibold">Catatan</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {resetsList
+                            .filter((rq) => matchText(rq.identifier, rq.roleHint, rq.status, rq.note))
+                            .map((rq) => (
+                              <tr key={rq.id} className="hover:bg-slate-50">
+                                <td className="px-6 py-3 font-mono tabular-nums text-xs text-slate-600">
+                                  {new Date(rq.requestedAt).toLocaleString('id-ID')}
+                                </td>
+                                <td className="px-6 py-3 font-mono tabular-nums font-medium text-slate-900">
+                                  {rq.identifier}
+                                </td>
+                                <td className="px-6 py-3 text-xs text-slate-600">{rq.roleHint || '-'}</td>
+                                <td className="px-6 py-3">
+                                  <StatusTag status={rq.status === 'Selesai' ? 'Disetujui' : 'Menunggu'} />
+                                </td>
+                                <td className="px-6 py-3 text-xs text-slate-600">{rq.note || '-'}</td>
+                              </tr>
+                            ))}
+                          {resetsList.length === 0 && (
+                            <tr>
+                              <td colSpan={5} className="px-6 py-6 text-center text-xs text-slate-500">
+                                Belum ada permintaan reset kata sandi.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+
+                <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div>
+                      <h3 className="font-display font-semibold text-sm text-slate-900">
+                        Cadangan Berkas JSON &amp; Pemulihan Cepat
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Unduh salinan lengkap seluruh tabel database sebagai berkas JSON atau pulihkan kapan saja tanpa akun tambahan.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={handleExportBackup}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-slate-300 rounded-md bg-white hover:bg-slate-50 text-slate-800"
+                      >
+                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Unduh Cadangan Data</span>
+                      </button>
+                      <label
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white rounded-md cursor-pointer ${
+                          restoringBackup ? 'opacity-50 pointer-events-none' : ''
+                        }`}
+                      >
+                        <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>{restoringBackup ? 'Memulihkan...' : 'Pulihkan dari JSON'}</span>
+                        <input
+                          type="file"
+                          accept=".json,application/json"
+                          aria-label="Pulihkan dari Cadangan JSON"
+                          disabled={restoringBackup}
+                          onChange={handleImportBackup}
+                          className="sr-only"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setShowOptionalCloud((prev) => !prev)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-200 rounded-md text-slate-600 hover:bg-slate-50"
+                      >
+                        <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>{showOptionalCloud ? 'Tutup Cloud Opsional' : 'Sinkron Cloud (Opsional)'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {showOptionalCloud && (
+                    <div className="pt-4 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                      <div className="text-xs text-slate-600">
+                        <div className="font-semibold text-slate-900">
+                          Sinkronisasi Lintas Perangkat (Firebase Firestore — Opsional)
+                        </div>
+                        <p className="mt-0.5">
+                          {firebaseUser
+                            ? `Terhubung sebagai ${firebaseUser.email}${cloudLastSyncAt ? ` · sinkron terakhir ${cloudLastSyncAt}` : ''}.`
+                            : 'Data sudah tersimpan otomatis di web. Hubungkan akun Google hanya jika ingin mencadangkan salinan ke Firebase Firestore pribadi Anda.'}
+                        </p>
+                        {cloudError && <p className="text-red-700 mt-1">{cloudError}</p>}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {!firebaseUser ? (
+                          <button
+                            type="button"
+                            disabled={!firebaseReady || cloudSyncing}
+                            onClick={async () => {
+                              setCloudError(null);
+                              try {
+                                await signInWithGoogleForFirebase();
+                              } catch (err) {
+                                setCloudError(
+                                  err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.',
+                                );
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+                          >
+                            <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Hubungkan Google (Opsional)</span>
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={cloudSyncing}
+                              onClick={() => void handleManualCloudPush()}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white hover:opacity-90 disabled:opacity-50"
+                            >
+                              <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>{cloudSyncing ? 'Menyimpan...' : 'Simpan ke Firestore'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={cloudSyncing}
+                              onClick={() => void handleManualCloudRestore(false)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+                            >
+                              <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Muat dari Firestore</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={cloudSyncing}
+                              onClick={() => void signOutFromFirebase()}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50"
+                            >
+                              <span>Putuskan</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </section>
+              </div>
+            );
+          })()}
 
           {activeTab === 'radius' && (
             <div className="space-y-6">

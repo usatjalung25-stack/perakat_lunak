@@ -1874,6 +1874,32 @@ export function createApiApp(): express.Express {
       })
       .sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
 
+    const leaves = db.leaves
+      .map((l) => {
+        const stu = db.students.find((s) => s.nis === l.nis);
+        const u = stu ? db.users.find((usr) => usr.id === stu.userId) : undefined;
+        const cls = stu ? db.classes.find((c) => c.id === stu.classId) : undefined;
+        return {
+          ...l,
+          studentName: u?.name ?? l.nis,
+          className: cls?.name ?? '-',
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const counselings = db.counselings
+      .map((c) => {
+        const stu = db.students.find((s) => s.nis === c.nis);
+        const u = stu ? db.users.find((usr) => usr.id === stu.userId) : undefined;
+        const cls = stu ? db.classes.find((cl) => cl.id === stu.classId) : undefined;
+        return {
+          ...c,
+          studentName: u?.name ?? c.nis,
+          className: cls?.name ?? '-',
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
     res.json({
       persistenceMode: getPersistenceMode(),
       settings: db.settings,
@@ -1884,7 +1910,9 @@ export function createApiApp(): express.Express {
       parents: db.parents,
       schedules: db.schedules,
       attendances,
-      leaves: db.leaves,
+      leaves,
+      counselings,
+      notificationsCount: db.notifications.length,
       recaps,
       announcements: [...(db.announcements ?? [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
       tasks,
