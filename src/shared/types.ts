@@ -10,6 +10,18 @@ export type TaskType = 'tugas' | 'pretest';
 
 export type AnnouncementCategory = 'Umum' | 'Penting' | 'Jadwal' | 'Ujian';
 
+export interface RolePortalTheme {
+  portalLabel: string;
+  welcomeTitle: string;
+  welcomeSubtitle: string;
+  primaryColor: string;
+  sidebarColor: string;
+  pageBackgroundColor: string;
+  bannerBackgroundUrl?: string;
+}
+
+export type RoleThemesConfig = Record<UserRole, RolePortalTheme>;
+
 export interface PortalBranding {
   schoolName: string;
   academicTerm: string;
@@ -17,10 +29,12 @@ export interface PortalBranding {
   heroHeadline: string;
   heroDescription?: string;
   heroBackgroundUrl?: string;
+  footerText?: string;
   pageBackgroundColor?: string;
   primaryColor: string;
   sidebarColor: string;
   logoUrl: string;
+  roleThemes?: Partial<Record<UserRole, Partial<RolePortalTheme>>>;
 }
 
 export interface SchoolGeofenceSettings extends PortalBranding {

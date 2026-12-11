@@ -1,7 +1,7 @@
 import React, { Component, useCallback, useEffect, useState } from 'react';
 import { apiRequest, clearStoredTabs, setAuthToken } from './api/client.ts';
 import { AdminWorkspace } from './components/AdminWorkspace.tsx';
-import { BrandProvider, DEFAULT_BRANDING } from './components/BrandContext.tsx';
+import { BrandProvider, DEFAULT_BRANDING, resolveRoleTheme } from './components/BrandContext.tsx';
 import { LoginPortal } from './components/LoginPortal.tsx';
 import { ParentWorkspace } from './components/ParentWorkspace.tsx';
 import { StudentWorkspace } from './components/StudentWorkspace.tsx';
@@ -104,11 +104,15 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.style.setProperty('--brand-primary', branding.primaryColor || '#0F2A4A');
-    document.documentElement.style.setProperty('--brand-sidebar', branding.sidebarColor || '#0F2A4A');
-    document.documentElement.style.setProperty('--brand-bg', branding.pageBackgroundColor || '#F4F6F9');
+    const activeTheme = user ? resolveRoleTheme(branding, user.role) : null;
+    const primary = activeTheme?.primaryColor || branding.primaryColor || '#0F2A4A';
+    const sidebar = activeTheme?.sidebarColor || branding.sidebarColor || '#0F2A4A';
+    const pageBg = activeTheme?.pageBackgroundColor || branding.pageBackgroundColor || '#F4F6F9';
+    document.documentElement.style.setProperty('--brand-primary', primary);
+    document.documentElement.style.setProperty('--brand-sidebar', sidebar);
+    document.documentElement.style.setProperty('--brand-bg', pageBg);
     document.title = `${branding.portalTitle} — ${branding.schoolName}`;
-  }, [branding]);
+  }, [branding, user]);
 
   useEffect(() => {
     const onQuotaExceeded = () => setGmpQuotaExceeded(true);

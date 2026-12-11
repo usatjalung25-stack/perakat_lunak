@@ -62,6 +62,7 @@ import type {
   PortalBranding,
   PretestQuestion,
   QrAttendanceSession,
+  RolePortalTheme,
   ScheduleItem,
   SchoolDatabase,
   StudentRecord,
@@ -145,6 +146,63 @@ function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
 }
 
+const ALL_PORTAL_ROLES: readonly UserRole[] = ['siswa', 'guru', 'orang_tua', 'admin'];
+
+function sanitizeRoleThemesInput(
+  incoming: unknown,
+  existing: PortalBranding['roleThemes'],
+): { value: Partial<Record<UserRole, Partial<RolePortalTheme>>>; error?: string } {
+  const result: Partial<Record<UserRole, Partial<RolePortalTheme>>> = {
+    siswa: { ...(existing?.siswa ?? {}) },
+    guru: { ...(existing?.guru ?? {}) },
+    orang_tua: { ...(existing?.orang_tua ?? {}) },
+    admin: { ...(existing?.admin ?? {}) },
+  };
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+    return { value: result };
+  }
+  const obj = incoming as Record<string, unknown>;
+  for (const role of ALL_PORTAL_ROLES) {
+    const rawRole = obj[role];
+    if (!rawRole || typeof rawRole !== 'object' || Array.isArray(rawRole)) continue;
+    const item = rawRole as Record<string, unknown>;
+    const cur = { ...(result[role] ?? {}) };
+    if (typeof item.portalLabel === 'string') {
+      cur.portalLabel = sanitizePlainText(item.portalLabel, 80);
+    }
+    if (typeof item.welcomeTitle === 'string') {
+      cur.welcomeTitle = sanitizePlainText(item.welcomeTitle, 140);
+    }
+    if (typeof item.welcomeSubtitle === 'string') {
+      cur.welcomeSubtitle = sanitizePlainText(item.welcomeSubtitle, 320);
+    }
+    for (const [colorField, label] of [
+      ['primaryColor', 'Warna utama'],
+      ['sidebarColor', 'Warna sidebar'],
+      ['pageBackgroundColor', 'Warna latar halaman'],
+    ] as const) {
+      const val = item[colorField];
+      if (typeof val === 'string' && val.trim()) {
+        if (!isHexColor(val)) {
+          return {
+            value: result,
+            error: `${label} untuk peran ${role} harus format hex valid (misal #1D4ED8).`,
+          };
+        }
+        cur[colorField] = val.trim().toUpperCase();
+      }
+    }
+    if (typeof item.bannerBackgroundUrl === 'string') {
+      const bg = item.bannerBackgroundUrl.trim();
+      if (bg === '' || bg === 'none' || bg.startsWith('/api/public/background/')) {
+        cur.bannerBackgroundUrl = bg.slice(0, 500);
+      }
+    }
+    result[role] = cur;
+  }
+  return { value: result };
+}
+
 function pickPublicBranding(settings: PortalBranding): PortalBranding {
   return {
     schoolName: settings.schoolName,
@@ -155,10 +213,12 @@ function pickPublicBranding(settings: PortalBranding): PortalBranding {
       settings.heroDescription ||
       'Sistem terpadu bergaya E-Learning untuk presensi QR & radius lokasi sekolah, pengajuan izin digital, notifikasi orang tua, pembinaan BK, serta pre-test dan pengumpulan tugas.',
     heroBackgroundUrl: settings.heroBackgroundUrl ?? '',
+    footerText: settings.footerText ?? '',
     pageBackgroundColor: settings.pageBackgroundColor || '#F4F6F9',
     primaryColor: settings.primaryColor || '#0F2A4A',
     sidebarColor: settings.sidebarColor || '#0F2A4A',
     logoUrl: settings.logoUrl || '',
+    roleThemes: settings.roleThemes,
   };
 }
 
@@ -245,7 +305,11 @@ export function createApiApp(): express.Express {
       return;
     }
     const db = getDb();
-    if (db.settings.heroBackgroundUrl !== `/api/public/background/${requested}`) {
+    const bgPath = `/api/public/background/${requested}`;
+    const usedByRole = ALL_PORTAL_ROLES.some(
+      (role) => db.settings.roleThemes?.[role]?.bannerBackgroundUrl === bgPath,
+    );
+    if (db.settings.heroBackgroundUrl !== bgPath && !usedByRole) {
       res.status(403).json({ error: 'Akses ditolak: berkas bukan latar belakang portal aktif.' });
       return;
     }
@@ -616,12 +680,13 @@ export function createApiApp(): express.Express {
     res.json({ settings: db.settings });
   }));
 
-  // Admin: update portal appearance, colors, backgrounds, and custom school logo
+  // Admin: update portal appearance, colors, backgrounds, per-role themes, and custom school logo
   app.put('/api/admin/settings/appearance', requireAuth('admin'), asyncHandler(async (req: AuthenticatedRequest, res) => {
     const {
       portalTitle,
       heroHeadline,
       heroDescription,
+      footerText,
       schoolName,
       academicTerm,
       primaryColor,
@@ -634,10 +699,17 @@ export function createApiApp(): express.Express {
       heroBgBase64,
       resetHeroBackground,
       useGradientHeroBackground,
+      roleThemes,
+      roleBannerTarget,
+      roleBannerName,
+      roleBannerBase64,
+      resetRoleBanner,
+      useGradientRoleBanner,
     } = req.body as {
       portalTitle?: string;
       heroHeadline?: string;
       heroDescription?: string;
+      footerText?: string;
       schoolName?: string;
       academicTerm?: string;
       primaryColor?: string;
@@ -650,6 +722,12 @@ export function createApiApp(): express.Express {
       heroBgBase64?: string;
       resetHeroBackground?: boolean;
       useGradientHeroBackground?: boolean;
+      roleThemes?: PortalBranding['roleThemes'];
+      roleBannerTarget?: UserRole;
+      roleBannerName?: string;
+      roleBannerBase64?: string;
+      resetRoleBanner?: boolean;
+      useGradientRoleBanner?: boolean;
     };
 
     const db = getDb();
@@ -666,6 +744,35 @@ export function createApiApp(): express.Express {
     if (pageBackgroundColor && !isHexColor(pageBackgroundColor)) {
       res.status(400).json({ error: 'Warna latar belakang harus format hex valid (misal #F4F6F9).' });
       return;
+    }
+
+    const parsedRoleThemes = sanitizeRoleThemesInput(roleThemes, db.settings.roleThemes);
+    if (parsedRoleThemes.error) {
+      res.status(400).json({ error: parsedRoleThemes.error });
+      return;
+    }
+    const nextRoleThemes = parsedRoleThemes.value;
+
+    if (roleBannerTarget && ALL_PORTAL_ROLES.includes(roleBannerTarget)) {
+      const targetObj = { ...(nextRoleThemes[roleBannerTarget] ?? {}) };
+      if (resetRoleBanner) {
+        targetObj.bannerBackgroundUrl = '';
+      } else if (useGradientRoleBanner) {
+        targetObj.bannerBackgroundUrl = 'none';
+      } else if (roleBannerName && roleBannerBase64) {
+        if (!/\.(png|jpe?g|webp|svg)$/i.test(roleBannerName)) {
+          res.status(400).json({ error: 'Gambar latar banner peran harus berformat PNG, JPG, WEBP, atau SVG.' });
+          return;
+        }
+        try {
+          const savedRoleBg = await saveSafeUploadFileAsync(roleBannerName, roleBannerBase64);
+          targetObj.bannerBackgroundUrl = `/api/public/background/${savedRoleBg.storedFileName}`;
+        } catch (err) {
+          res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menyimpan latar banner peran.' });
+          return;
+        }
+      }
+      nextRoleThemes[roleBannerTarget] = targetObj;
     }
 
     let nextLogoUrl = db.settings.logoUrl ?? '';
@@ -707,6 +814,8 @@ export function createApiApp(): express.Express {
     const safePortalTitle = sanitizePlainText(portalTitle, 80);
     const safeHeadline = sanitizePlainText(heroHeadline, 140);
     const safeDesc = sanitizePlainText(heroDescription, 320);
+    const safeFooterText =
+      footerText !== undefined ? sanitizePlainText(footerText, 240) : db.settings.footerText ?? '';
     const safeSchoolName = sanitizePlainText(schoolName, 120);
     const safeTerm = sanitizePlainText(academicTerm, 80);
 
@@ -716,12 +825,14 @@ export function createApiApp(): express.Express {
       heroHeadline: safeHeadline || db.settings.heroHeadline,
       heroDescription: safeDesc || db.settings.heroDescription,
       heroBackgroundUrl: nextHeroBgUrl,
+      footerText: safeFooterText,
       pageBackgroundColor: pageBackgroundColor?.trim() || db.settings.pageBackgroundColor || '#F4F6F9',
       schoolName: safeSchoolName || db.settings.schoolName,
       academicTerm: safeTerm || db.settings.academicTerm,
       primaryColor: primaryColor?.trim() || db.settings.primaryColor,
       sidebarColor: sidebarColor?.trim() || db.settings.sidebarColor,
       logoUrl: nextLogoUrl,
+      roleThemes: nextRoleThemes,
       updatedAt: new Date().toISOString(),
       updatedBy: adminUser?.name ?? 'Admin',
     };
@@ -2883,6 +2994,9 @@ export function createApiApp(): express.Express {
       if (typeof s.heroDescription === 'string') {
         db.settings.heroDescription = sanitizePlainText(s.heroDescription, 600);
       }
+      if (typeof s.footerText === 'string') {
+        db.settings.footerText = sanitizePlainText(s.footerText, 240);
+      }
       if (typeof s.heroBackgroundUrl === 'string' && !s.heroBackgroundUrl.startsWith('data:')) {
         db.settings.heroBackgroundUrl = s.heroBackgroundUrl.slice(0, 500);
       }
@@ -2897,6 +3011,12 @@ export function createApiApp(): express.Express {
       }
       if (s.sidebarColor && isHexColor(s.sidebarColor)) {
         db.settings.sidebarColor = s.sidebarColor;
+      }
+      if (s.roleThemes && typeof s.roleThemes === 'object') {
+        const syncedRoles = sanitizeRoleThemesInput(s.roleThemes, db.settings.roleThemes);
+        if (!syncedRoles.error) {
+          db.settings.roleThemes = syncedRoles.value;
+        }
       }
       if (
         typeof s.latitude === 'number' &&

@@ -11,7 +11,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { PublicUser } from '../shared/types.ts';
-import { useBranding } from './BrandContext.tsx';
+import { resolveRoleTheme, useBranding } from './BrandContext.tsx';
 
 export function AcademicCrest({
   className = 'w-9 h-9',
@@ -175,6 +175,11 @@ export function PortalShell({
   const { branding } = useBranding();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const currentNav = navItems.find((n) => n.id === activeTab);
+  const roleTheme = resolveRoleTheme(branding, user.role);
+  const effectiveRoleTitle = roleTheme.portalLabel || roleTitle;
+  const effectiveFooter = branding.footerText?.trim() || schoolName;
+  const hasBannerImage =
+    Boolean(roleTheme.bannerBackgroundUrl) && roleTheme.bannerBackgroundUrl !== 'none';
 
   return (
     <div className="min-h-screen flex bg-[var(--brand-bg,#F4F6F9)] text-slate-900">
@@ -186,7 +191,7 @@ export function PortalShell({
             <div className="font-display font-bold text-sm tracking-tight text-white truncate">
               {branding.portalTitle}
             </div>
-            <div className="text-xs text-slate-300 truncate">{roleTitle}</div>
+            <div className="text-xs text-slate-300 truncate">{effectiveRoleTitle}</div>
           </div>
         </div>
 
@@ -219,7 +224,7 @@ export function PortalShell({
         </nav>
 
         <div className="p-4 border-t border-white/10 text-xs text-slate-300 space-y-1">
-          <div className="font-medium text-white truncate">{schoolName}</div>
+          <div className="font-medium text-white truncate">{effectiveFooter}</div>
           <div className="text-slate-400 truncate">{academicTerm}</div>
         </div>
       </aside>
@@ -293,7 +298,7 @@ export function PortalShell({
             </button>
             <div className="flex items-center gap-2 text-sm min-w-0">
               <span className="hidden sm:inline font-display font-semibold text-slate-900 whitespace-nowrap shrink-0">
-                {roleTitle}
+                {effectiveRoleTitle}
               </span>
               <span className="hidden sm:inline text-slate-400" aria-hidden="true">/</span>
               <span className="font-display sm:font-sans font-semibold sm:font-normal text-slate-900 sm:text-slate-600 truncate">
@@ -321,7 +326,53 @@ export function PortalShell({
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 pb-24 lg:pb-8 max-w-6xl w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-6 pb-24 lg:pb-8 max-w-6xl w-full mx-auto space-y-5">
+          {(roleTheme.welcomeTitle || roleTheme.welcomeSubtitle) && (
+            <section
+              className="relative rounded-lg overflow-hidden border border-slate-200 text-white no-print"
+              style={{
+                background: `linear-gradient(135deg, ${roleTheme.sidebarColor} 0%, ${roleTheme.primaryColor} 100%)`,
+              }}
+            >
+              {hasBannerImage && (
+                <img
+                  src={roleTheme.bannerBackgroundUrl}
+                  alt={roleTheme.welcomeTitle || effectiveRoleTitle}
+                  referrerPolicy="no-referrer"
+                  className="absolute inset-0 w-full h-full object-cover"
+                />
+              )}
+              <div
+                className={`relative px-5 py-4 flex flex-wrap items-center justify-between gap-4 ${
+                  hasBannerImage
+                    ? 'bg-gradient-to-r from-slate-950/90 via-slate-950/75 to-slate-950/45'
+                    : 'bg-slate-950/15'
+                }`}
+              >
+                <div className="min-w-0 max-w-2xl space-y-1">
+                  <div className="text-xs text-amber-300 font-medium">
+                    {schoolName} · {effectiveRoleTitle}
+                  </div>
+                  {roleTheme.welcomeTitle && (
+                    <h1 className="font-display font-bold text-base sm:text-lg text-white leading-snug">
+                      {roleTheme.welcomeTitle}
+                    </h1>
+                  )}
+                  {roleTheme.welcomeSubtitle && (
+                    <p className="text-xs text-slate-200 leading-relaxed">
+                      {roleTheme.welcomeSubtitle}
+                    </p>
+                  )}
+                </div>
+                <div className="hidden sm:block text-right text-xs text-slate-200 shrink-0">
+                  <div className="font-semibold text-white">{academicTerm}</div>
+                  {branding.footerText && (
+                    <div className="text-slate-300 truncate max-w-[200px]">{branding.footerText}</div>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
           {children}
         </main>
 

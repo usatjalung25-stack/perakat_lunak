@@ -11,7 +11,7 @@ import {
 import { apiRequest, setAuthToken } from '../api/client.ts';
 import type { PublicUser } from '../shared/types.ts';
 import { AcademicCrest } from './AcademicLogo.tsx';
-import { DEFAULT_BRANDING, useBranding } from './BrandContext.tsx';
+import { DEFAULT_BRANDING, resolveRoleTheme, useBranding } from './BrandContext.tsx';
 
 interface LoginResponse {
   token: string;
@@ -101,6 +101,10 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
       ? heroBgUrl
       : '/src/assets/images/campus_portal_hero_1796636306839.jpg';
   const heroDescriptionText = branding.heroDescription || DEFAULT_BRANDING.heroDescription;
+  const studentTheme = resolveRoleTheme(branding, 'siswa');
+  const teacherTheme = resolveRoleTheme(branding, 'guru');
+  const parentTheme = resolveRoleTheme(branding, 'orang_tua');
+  const adminTheme = resolveRoleTheme(branding, 'admin');
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--brand-bg,#F4F6F9)]">
@@ -179,45 +183,41 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
               <div className="p-4 rounded-md bg-slate-50 border border-slate-200">
                 <div className="flex items-center gap-2 font-semibold text-slate-900 mb-1">
-                  <BookOpen className="w-4 h-4 text-[var(--brand-primary,#0F2A4A)]" aria-hidden="true" />
-                  <span>Siswa / Mahasiswa</span>
+                  <BookOpen className="w-4 h-4 shrink-0" style={{ color: studentTheme.primaryColor }} aria-hidden="true" />
+                  <span>{studentTheme.portalLabel}</span>
                 </div>
                 <p className="text-slate-600 text-xs leading-relaxed">
-                  Masuk dengan NISN. Mengakses presensi QR &amp; radius sekolah, pengajuan izin,
-                  pengerjaan pre-test ber-timer, unggah tugas, serta pengumuman guru.
+                  {studentTheme.welcomeSubtitle}
                 </p>
               </div>
 
               <div className="p-4 rounded-md bg-slate-50 border border-slate-200">
                 <div className="flex items-center gap-2 font-semibold text-slate-900 mb-1">
-                  <UserCheck className="w-4 h-4 text-[var(--brand-primary,#0F2A4A)]" aria-hidden="true" />
-                  <span>Guru, Wali Kelas &amp; Piket/BK</span>
+                  <UserCheck className="w-4 h-4 shrink-0" style={{ color: teacherTheme.primaryColor }} aria-hidden="true" />
+                  <span>{teacherTheme.portalLabel}</span>
                 </div>
                 <p className="text-slate-600 text-xs leading-relaxed">
-                  Sesi QR Code dinamis 30 detik &amp; sandi acak, presensi kelas, persetujuan izin,
-                  catatan BK, informasi siswa, serta pembuat soal pre-test dari file materi.
+                  {teacherTheme.welcomeSubtitle}
                 </p>
               </div>
 
               <div className="p-4 rounded-md bg-slate-50 border border-slate-200">
                 <div className="flex items-center gap-2 font-semibold text-slate-900 mb-1">
-                  <Users className="w-4 h-4 text-[var(--brand-primary,#0F2A4A)]" aria-hidden="true" />
-                  <span>Orang Tua / Wali</span>
+                  <Users className="w-4 h-4 shrink-0" style={{ color: parentTheme.primaryColor }} aria-hidden="true" />
+                  <span>{parentTheme.portalLabel}</span>
                 </div>
                 <p className="text-slate-600 text-xs leading-relaxed">
-                  Menerima pemberitahuan ketidakhadiran siswa secara langsung, memantau rekap kehadiran anak,
-                  dan mengajukan izin sakit/keperluan dengan lampiran surat.
+                  {parentTheme.welcomeSubtitle}
                 </p>
               </div>
 
               <div className="p-4 rounded-md bg-slate-50 border border-slate-200">
                 <div className="flex items-center gap-2 font-semibold text-slate-900 mb-1">
-                  <ShieldCheck className="w-4 h-4 text-[var(--brand-primary,#0F2A4A)]" aria-hidden="true" />
-                  <span>Admin Sekolah</span>
+                  <ShieldCheck className="w-4 h-4 shrink-0" style={{ color: adminTheme.primaryColor }} aria-hidden="true" />
+                  <span>{adminTheme.portalLabel}</span>
                 </div>
                 <p className="text-slate-600 text-xs leading-relaxed">
-                  Pengaturan lokasi realtime Google Maps &amp; radius sekolah, kustomisasi tampilan &amp; logo,
-                  kelola akun guru/siswa/kelas, serta laporan bulanan.
+                  {adminTheme.welcomeSubtitle}
                 </p>
               </div>
             </div>
@@ -438,7 +438,7 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
       </main>
 
       <footer className="bg-white border-t border-slate-200 py-4 px-4 sm:px-6 text-center text-xs text-slate-600">
-        {branding.portalTitle} · {branding.schoolName}
+        {branding.footerText?.trim() || `${branding.portalTitle} · ${branding.schoolName}`}
       </footer>
     </div>
   );

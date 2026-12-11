@@ -61,10 +61,10 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'schoolName', 'academicTerm', 'portalTitle', 'heroHeadline',
-          'heroDescription', 'heroBackgroundUrl', 'pageBackgroundColor',
-          'primaryColor', 'sidebarColor', 'logoUrl', 'latitude', 'longitude',
-          'radiusMeters', 'strictGeofence', 'updatedBy', 'ownerUid',
-          'createdAt', 'updatedAt'
+          'heroDescription', 'heroBackgroundUrl', 'footerText', 'roleThemesJson',
+          'pageBackgroundColor', 'primaryColor', 'sidebarColor', 'logoUrl',
+          'latitude', 'longitude', 'radiusMeters', 'strictGeofence',
+          'updatedBy', 'ownerUid', 'createdAt', 'updatedAt'
         ])
         && data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 160
         && data.academicTerm is string && data.academicTerm.size() >= 1 && data.academicTerm.size() <= 100
@@ -72,6 +72,8 @@ service cloud.firestore {
         && data.heroHeadline is string && data.heroHeadline.size() >= 1 && data.heroHeadline.size() <= 200
         && (!('heroDescription' in data) || (data.heroDescription is string && data.heroDescription.size() <= 600))
         && (!('heroBackgroundUrl' in data) || (data.heroBackgroundUrl is string && data.heroBackgroundUrl.size() <= 500))
+        && (!('footerText' in data) || (data.footerText is string && data.footerText.size() <= 240))
+        && (!('roleThemesJson' in data) || (data.roleThemesJson is string && data.roleThemesJson.size() <= 8000))
         && (!('pageBackgroundColor' in data) || isHexColorStr(data.pageBackgroundColor))
         && isHexColorStr(data.primaryColor)
         && isHexColorStr(data.sidebarColor)
@@ -227,9 +229,10 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'schoolName', 'academicTerm', 'portalTitle', 'heroHeadline',
-            'heroDescription', 'heroBackgroundUrl', 'pageBackgroundColor',
-            'primaryColor', 'sidebarColor', 'logoUrl', 'latitude', 'longitude',
-            'radiusMeters', 'strictGeofence', 'updatedBy', 'updatedAt'
+            'heroDescription', 'heroBackgroundUrl', 'footerText', 'roleThemesJson',
+            'pageBackgroundColor', 'primaryColor', 'sidebarColor', 'logoUrl',
+            'latitude', 'longitude', 'radiusMeters', 'strictGeofence',
+            'updatedBy', 'updatedAt'
           ]);
         allow delete: if isValidId(adminId) && isValidId(settingId) && isAdminWorkspaceOwner(adminId);
       }

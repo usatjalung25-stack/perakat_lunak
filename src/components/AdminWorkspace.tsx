@@ -57,12 +57,15 @@ import type {
   ParentRecord,
   PasswordResetRequest,
   PublicUser,
+  RolePortalTheme,
+  RoleThemesConfig,
   ScheduleItem,
   SchoolGeofenceSettings,
   TaskSubmission,
+  UserRole,
 } from '../shared/types.ts';
 import { AcademicCrest, PasswordInput, PortalShell, StatusTag, type NavItem } from './AcademicLogo.tsx';
-import { DEFAULT_BRANDING, useBranding } from './BrandContext.tsx';
+import { DEFAULT_BRANDING, DEFAULT_ROLE_THEMES, useBranding } from './BrandContext.tsx';
 import { PretestBuilderPanel } from './PretestBuilderPanel.tsx';
 import { SchoolLocationMap } from './SchoolLocationMap.tsx';
 
@@ -175,16 +178,29 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   const [strictGeofence, setStrictGeofence] = useState(true);
   const [savingSettings, setSavingSettings] = useState(false);
 
-  // Appearance, background & logo customization state
+  // Appearance, background, per-role themes & logo customization state
+  const [appearanceScope, setAppearanceScope] = useState<'global' | UserRole>('global');
   const [portalTitle, setPortalTitle] = useState('');
   const [heroHeadline, setHeroHeadline] = useState('');
   const [heroDescription, setHeroDescription] = useState('');
+  const [footerText, setFooterText] = useState('');
   const [primaryColor, setPrimaryColor] = useState('#0F2A4A');
   const [sidebarColor, setSidebarColor] = useState('#0F2A4A');
   const [pageBackgroundColor, setPageBackgroundColor] = useState('#F4F6F9');
   const [logoFile, setLogoFile] = useState<{ name: string; base64: string } | null>(null);
   const [heroBgFile, setHeroBgFile] = useState<{ name: string; base64: string } | null>(null);
   const [heroBgMode, setHeroBgMode] = useState<'default' | 'gradient' | 'custom'>('default');
+  const [roleThemes, setRoleThemes] = useState<RoleThemesConfig>(() => ({
+    siswa: { ...DEFAULT_ROLE_THEMES.siswa },
+    guru: { ...DEFAULT_ROLE_THEMES.guru },
+    orang_tua: { ...DEFAULT_ROLE_THEMES.orang_tua },
+    admin: { ...DEFAULT_ROLE_THEMES.admin },
+  }));
+  const [roleBannerFile, setRoleBannerFile] = useState<{
+    role: UserRole;
+    name: string;
+    base64: string;
+  } | null>(null);
   const [savingAppearance, setSavingAppearance] = useState(false);
 
   // Admin attendance entry within radius
@@ -295,6 +311,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
         setPortalTitle(res.settings.portalTitle || 'SIAKAD E-Learning');
         setHeroHeadline(res.settings.heroHeadline || '');
         setHeroDescription(res.settings.heroDescription || DEFAULT_BRANDING.heroDescription || '');
+        setFooterText(res.settings.footerText || '');
         setPrimaryColor(res.settings.primaryColor || '#0F2A4A');
         setSidebarColor(res.settings.sidebarColor || '#0F2A4A');
         setPageBackgroundColor(res.settings.pageBackgroundColor || '#F4F6F9');
@@ -305,6 +322,13 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
               ? 'custom'
               : 'default',
         );
+        const mergedRoles: RoleThemesConfig = {
+          siswa: { ...DEFAULT_ROLE_THEMES.siswa, ...(res.settings.roleThemes?.siswa ?? {}) },
+          guru: { ...DEFAULT_ROLE_THEMES.guru, ...(res.settings.roleThemes?.guru ?? {}) },
+          orang_tua: { ...DEFAULT_ROLE_THEMES.orang_tua, ...(res.settings.roleThemes?.orang_tua ?? {}) },
+          admin: { ...DEFAULT_ROLE_THEMES.admin, ...(res.settings.roleThemes?.admin ?? {}) },
+        };
+        setRoleThemes(mergedRoles);
         settingsHydratedRef.current = true;
       }
 
@@ -667,6 +691,69 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
     }
   }
 
+  function updateRoleThemeField(role: UserRole, field: keyof RolePortalTheme, value: string) {
+    setRoleThemes((prev) => ({
+      ...prev,
+      [role]: {
+        ...prev[role],
+        [field]: value,
+      },
+    }));
+  }
+
+  async function handleRoleBannerFileChange(
+    role: UserRole,
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) {
+    const file = e.target.files?.[0];
+    if (!file) {
+      setRoleBannerFile(null);
+      return;
+    }
+    try {
+      const loaded = await readFileAsBase64(file, 2 * 1024 * 1024);
+      setRoleBannerFile({ role, name: loaded.name, base64: loaded.base64 });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal membaca berkas banner peran.',
+      });
+    }
+  }
+
+  async function handleResetRoleTheme(role: UserRole) {
+    const resetTarget: RoleThemesConfig = {
+      ...roleThemes,
+      [role]: { ...DEFAULT_ROLE_THEMES[role] },
+    };
+    setRoleThemes(resetTarget);
+    if (roleBannerFile?.role === role) {
+      setRoleBannerFile(null);
+    }
+    setSavingAppearance(true);
+    setFeedback(null);
+    try {
+      await apiRequest('/api/admin/settings/appearance', {
+        method: 'PUT',
+        body: JSON.stringify({
+          roleThemes: resetTarget,
+          roleBannerTarget: role,
+          resetRoleBanner: true,
+        }),
+      });
+      await refreshBranding();
+      await loadData({ syncForms: true });
+      setFeedback({ type: 'ok', text: `Tampilan portal ${role.replace('_', ' ')} dikembalikan ke bawaan.` });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal mereset tampilan peran.',
+      });
+    } finally {
+      setSavingAppearance(false);
+    }
+  }
+
   async function handleSaveAppearance(e: React.FormEvent) {
     e.preventDefault();
     setSavingAppearance(true);
@@ -678,6 +765,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
           portalTitle,
           heroHeadline,
           heroDescription,
+          footerText,
           schoolName,
           academicTerm,
           primaryColor,
@@ -688,15 +776,20 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
           heroBgName: heroBgFile?.name,
           heroBgBase64: heroBgFile?.base64,
           useGradientHeroBackground: heroBgMode === 'gradient' && !heroBgFile,
+          roleThemes,
+          roleBannerTarget: roleBannerFile?.role,
+          roleBannerName: roleBannerFile?.name,
+          roleBannerBase64: roleBannerFile?.base64,
         }),
       });
       setLogoFile(null);
       setHeroBgFile(null);
+      setRoleBannerFile(null);
       await refreshBranding();
       await loadData({ syncForms: true });
       setFeedback({
         type: 'ok',
-        text: 'Tampilan, tema warna, latar belakang, dan logo sekolah berhasil diperbarui di seluruh portal.',
+        text: 'Seluruh tampilan portal (Halaman Masuk, Guru, Siswa, Orang Tua/Wali, dan Admin) berhasil diperbarui.',
       });
     } catch (err) {
       setFeedback({
@@ -2543,359 +2636,754 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
             </div>
           )}
 
-          {activeTab === 'tampilan' && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              <section className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-6 space-y-5">
-                <div className="border-b border-slate-200 pb-4">
-                  <h2 className="font-display font-semibold text-base text-slate-900">
-                    Edit Tampilan Portal, Tema Warna &amp; Logo Sekolah
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Perubahan judul portal, warna utama, warna sidebar, dan logo kustom langsung diterapkan di halaman masuk dan seluruh workspace peran.
-                  </p>
-                </div>
+          {activeTab === 'tampilan' && (() => {
+            const scopeTabs: Array<{ id: 'global' | UserRole; label: string }> = [
+              { id: 'global', label: 'Umum & Masuk' },
+              { id: 'guru', label: 'Portal Guru' },
+              { id: 'siswa', label: 'Portal Siswa' },
+              { id: 'orang_tua', label: 'Orang Tua / Wali' },
+              { id: 'admin', label: 'Portal Admin' },
+            ];
+            const activeRoleTheme = appearanceScope !== 'global' ? roleThemes[appearanceScope] : null;
+            const activeRoleBannerPreview =
+              roleBannerFile && roleBannerFile.role === appearanceScope
+                ? roleBannerFile.base64
+                : activeRoleTheme?.bannerBackgroundUrl || '';
+            const previewPrimary =
+              activeRoleTheme?.primaryColor || primaryColor || '#0F2A4A';
+            const previewSidebar =
+              activeRoleTheme?.sidebarColor || sidebarColor || '#0F2A4A';
+            const previewBg =
+              activeRoleTheme?.pageBackgroundColor || pageBackgroundColor || '#F4F6F9';
 
-                <form onSubmit={handleSaveAppearance} className="space-y-4">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            return (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                <section className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-6 space-y-5">
+                  <div className="border-b border-slate-200 pb-4 space-y-3">
                     <div>
-                      <label htmlFor="app-title" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                        Nama Aplikasi / Judul Portal
-                      </label>
-                      <input
-                        id="app-title"
-                        type="text"
-                        value={portalTitle}
-                        onChange={(e) => setPortalTitle(e.target.value)}
-                        placeholder="Misal: SIAKAD E-Learning"
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
-                        required
-                      />
+                      <h2 className="font-display font-semibold text-base text-slate-900">
+                        Editor Tampilan Web Menyeluruh (Semua Peran)
+                      </h2>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Atur tampilan Halaman Masuk, Portal Guru, Siswa/Mahasiswa, Orang Tua/Wali, hingga Admin dalam satu tempat.
+                      </p>
                     </div>
-                    <div>
-                      <label htmlFor="app-school" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                        Nama Sekolah / Institusi
-                      </label>
-                      <input
-                        id="app-school"
-                        type="text"
-                        value={schoolName}
-                        onChange={(e) => setSchoolName(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
-                        required
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label htmlFor="app-headline" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Judul Slogan / Banner Halaman Masuk
-                    </label>
-                    <input
-                      id="app-headline"
-                      type="text"
-                      value={heroHeadline}
-                      onChange={(e) => setHeroHeadline(e.target.value)}
-                      placeholder="Portal Presensi, Perizinan & Pembelajaran Digital"
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
-                    />
-                  </div>
-
-                  <div>
-                    <label htmlFor="app-hero-desc" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Deskripsi Banner Halaman Masuk
-                    </label>
-                    <textarea
-                      id="app-hero-desc"
-                      rows={3}
-                      value={heroDescription}
-                      onChange={(e) => setHeroDescription(e.target.value)}
-                      placeholder="Deskripsi singkat fitur portal sekolah di banner halaman masuk..."
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div>
-                      <label htmlFor="app-primary" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                        Warna Aksen Utama (Tombol &amp; Highlight)
-                      </label>
-                      <div className="flex items-center gap-2">
-                        <input
-                          id="app-primary"
-                          type="color"
-                          value={primaryColor}
-                          onChange={(e) => setPrimaryColor(e.target.value.toUpperCase())}
-                          className="h-9 w-12 rounded border border-slate-300 cursor-pointer"
-                        />
-                        <input
-                          type="text"
-                          aria-label="Kode hex warna utama"
-                          value={primaryColor}
-                          onChange={(e) => setPrimaryColor(e.target.value.toUpperCase())}
-                          className="flex-1 px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
-                        />
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                        {['#0F2A4A', '#1D4ED8', '#0F766E', '#7C3AED', '#0369A1'].map((hex) => (
-                          <button
-                            key={hex}
-                            type="button"
-                            onClick={() => setPrimaryColor(hex)}
-                            className="px-2 py-0.5 text-[10px] font-mono rounded border border-slate-300 bg-slate-50 hover:bg-slate-100"
-                          >
-                            {hex}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div>
-                      <label htmlFor="app-sidebar" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                        Warna Sidebar &amp; Header Gelap
-                      </label>
-                      <div className="flex items-center gap-2">
-                        <input
-                          id="app-sidebar"
-                          type="color"
-                          value={sidebarColor}
-                          onChange={(e) => setSidebarColor(e.target.value.toUpperCase())}
-                          className="h-9 w-12 rounded border border-slate-300 cursor-pointer"
-                        />
-                        <input
-                          type="text"
-                          aria-label="Kode hex warna sidebar"
-                          value={sidebarColor}
-                          onChange={(e) => setSidebarColor(e.target.value.toUpperCase())}
-                          className="flex-1 px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
-                        />
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                        {['#0F2A4A', '#111827', '#134E4A', '#312E81', '#3F1D2B'].map((hex) => (
-                          <button
-                            key={hex}
-                            type="button"
-                            onClick={() => setSidebarColor(hex)}
-                            className="px-2 py-0.5 text-[10px] font-mono rounded border border-slate-300 bg-slate-50 hover:bg-slate-100"
-                          >
-                            {hex}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label htmlFor="app-page-bg" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Warna Latar Belakang Halaman Portal
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="app-page-bg"
-                        type="color"
-                        value={pageBackgroundColor}
-                        onChange={(e) => setPageBackgroundColor(e.target.value.toUpperCase())}
-                        className="h-9 w-12 rounded border border-slate-300 cursor-pointer"
-                      />
-                      <input
-                        type="text"
-                        aria-label="Kode hex latar belakang halaman"
-                        value={pageBackgroundColor}
-                        onChange={(e) => setPageBackgroundColor(e.target.value.toUpperCase())}
-                        className="flex-1 px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
-                      />
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                      {['#F4F6F9', '#EEF2FF', '#ECFEFF', '#F0FDF4', '#FFFBEB'].map((hex) => (
-                        <button
-                          key={hex}
-                          type="button"
-                          onClick={() => setPageBackgroundColor(hex)}
-                          className="px-2 py-0.5 text-[10px] font-mono rounded border border-slate-300 bg-slate-50 hover:bg-slate-100"
-                        >
-                          {hex}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div>
-                    <label htmlFor="app-hero-bg-upload" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Gambar Latar Belakang Banner Halaman Masuk (PNG, JPG, WEBP, SVG — maks 2 MB)
-                    </label>
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <label
-                        htmlFor="app-hero-bg-upload"
-                        className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold border border-slate-300 rounded-md bg-slate-50 hover:bg-slate-100 cursor-pointer"
-                      >
-                        <ImagePlus className="w-4 h-4" aria-hidden="true" />
-                        <span>Pilih Foto Latar Belakang</span>
-                      </label>
-                      <input
-                        id="app-hero-bg-upload"
-                        type="file"
-                        accept=".png,.jpg,.jpeg,.webp,.svg"
-                        onChange={handleHeroBgFileChange}
-                        className="sr-only"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleUseGradientHeroBg}
-                        disabled={savingAppearance}
-                        className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border rounded-md ${
-                          heroBgMode === 'gradient' && !heroBgFile
-                            ? 'bg-slate-900 text-white border-slate-900'
-                            : 'border-slate-300 hover:bg-slate-50 text-slate-700'
-                        }`}
-                      >
-                        <span>Gunakan Gradien Warna (Tanpa Foto)</span>
-                      </button>
-                      {(branding.heroBackgroundUrl || heroBgFile) && (
-                        <button
-                          type="button"
-                          onClick={handleResetHeroBg}
-                          disabled={savingAppearance}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-300 rounded-md hover:bg-slate-50 text-slate-700"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>Reset Latar Bawaan</span>
-                        </button>
-                      )}
-                    </div>
-                    {heroBgFile && (
-                      <div className="mt-1.5 text-xs text-emerald-700 font-medium">
-                        Foto latar siap disimpan: {heroBgFile.name}
-                      </div>
-                    )}
-                  </div>
-
-                  <div>
-                    <label htmlFor="app-logo-upload" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Unggah Logo Sekolah Baru (PNG, JPG, WEBP, SVG — maks 2 MB)
-                    </label>
-                    <div className="flex flex-wrap items-center gap-3">
-                      <label
-                        htmlFor="app-logo-upload"
-                        className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold border border-slate-300 rounded-md bg-slate-50 hover:bg-slate-100 cursor-pointer"
-                      >
-                        <ImagePlus className="w-4 h-4" aria-hidden="true" />
-                        <span>Pilih Berkas Logo</span>
-                      </label>
-                      <input
-                        id="app-logo-upload"
-                        type="file"
-                        accept=".png,.jpg,.jpeg,.webp,.svg"
-                        onChange={handleLogoFileChange}
-                        className="sr-only"
-                      />
-                      {logoFile && (
-                        <span className="text-xs text-emerald-700 font-medium">
-                          Siap disimpan: {logoFile.name}
-                        </span>
-                      )}
-                      {branding.logoUrl && (
-                        <button
-                          type="button"
-                          onClick={handleResetLogo}
-                          disabled={savingAppearance}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-300 rounded-md hover:bg-slate-50 text-slate-700"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>Reset Logo Bawaan</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={savingAppearance}
-                    className="px-5 py-2.5 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-60"
-                  >
-                    {savingAppearance ? 'Menyimpan...' : 'Simpan Tampilan & Logo'}
-                  </button>
-                </form>
-              </section>
-
-              <section className="lg:col-span-5 bg-white border border-slate-200 rounded-lg p-6 space-y-4">
-                <h3 className="font-display font-semibold text-sm text-slate-900">
-                  Pratinjau Tampilan, Latar Belakang &amp; Logo Portal
-                </h3>
-                <div className="rounded-lg overflow-hidden border border-slate-200">
-                  <div
-                    className="p-5 text-white space-y-3"
-                    style={{ backgroundColor: sidebarColor || '#0F2A4A' }}
-                  >
-                    <div className="flex items-center gap-3">
-                      <AcademicCrest
-                        className="w-10 h-10"
-                        logoUrl={logoFile ? logoFile.base64 : branding.logoUrl}
-                      />
-                      <div className="min-w-0">
-                        <div className="font-display font-bold text-sm text-white truncate">
-                          {portalTitle || branding.portalTitle}
-                        </div>
-                        <div className="text-xs text-slate-300 truncate">
-                          {schoolName || branding.schoolName}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div
-                    className="p-4 space-y-3"
-                    style={{ backgroundColor: pageBackgroundColor || '#F4F6F9' }}
-                  >
                     <div
-                      className="relative rounded-md overflow-hidden border border-slate-200"
-                      style={
-                        heroBgMode === 'gradient' && !heroBgFile
-                          ? {
-                              background: `linear-gradient(135deg, ${sidebarColor || '#0F2A4A'} 0%, ${primaryColor || '#0F2A4A'} 100%)`,
-                            }
-                          : undefined
-                      }
+                      className="flex flex-wrap gap-1.5 p-1 bg-slate-100 rounded-lg"
+                      role="tablist"
+                      aria-label="Pilih bagian tampilan web yang diedit"
                     >
-                      {heroBgMode === 'gradient' && !heroBgFile ? (
-                        <div className="w-full h-44" aria-hidden="true" />
-                      ) : (
-                        <img
-                          src={
-                            heroBgFile?.base64 ||
-                            (branding.heroBackgroundUrl && branding.heroBackgroundUrl !== 'none'
-                              ? branding.heroBackgroundUrl
-                              : '/src/assets/images/campus_portal_hero_1796636306839.jpg')
-                          }
-                          alt="Pratinjau Latar Belakang Banner"
-                          className="w-full h-44 object-cover"
-                        />
-                      )}
-                      <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/55 to-slate-950/15 flex flex-col justify-end p-4">
-                        <div className="text-[10px] font-medium text-amber-300 mb-1">
-                          {schoolName || branding.schoolName} · Portal Akademik Terpadu
-                        </div>
-                        <div className="font-display font-bold text-sm text-white leading-snug">
-                          {heroHeadline || branding.heroHeadline}
-                        </div>
-                        <p className="text-[11px] text-slate-200 mt-1 line-clamp-2">
-                          {heroDescription || branding.heroDescription}
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="p-3 bg-white rounded border border-slate-200 flex items-center justify-between gap-3">
-                      <span className="text-xs text-slate-600">Contoh Tombol Aksi Tema:</span>
-                      <span
-                        className="px-3.5 py-1.5 rounded text-xs font-semibold text-white"
-                        style={{ backgroundColor: primaryColor || '#0F2A4A' }}
-                      >
-                        {portalTitle || 'SIAKAD'}
-                      </span>
+                      {scopeTabs.map((tab) => {
+                        const isActive = appearanceScope === tab.id;
+                        return (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={isActive}
+                            onClick={() => setAppearanceScope(tab.id)}
+                            className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                              isActive
+                                ? 'bg-white text-slate-900 shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            {tab.label}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
-                </div>
-              </section>
-            </div>
-          )}
+
+                  <form onSubmit={handleSaveAppearance} className="space-y-4">
+                    {appearanceScope === 'global' ? (
+                      <>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                          <div>
+                            <label htmlFor="app-title" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                              Nama Aplikasi / Judul Portal
+                            </label>
+                            <input
+                              id="app-title"
+                              type="text"
+                              value={portalTitle}
+                              onChange={(e) => setPortalTitle(e.target.value)}
+                              placeholder="Misal: SIAKAD E-Learning"
+                              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                              required
+                            />
+                          </div>
+                          <div>
+                            <label htmlFor="app-school" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                              Nama Sekolah / Institusi
+                            </label>
+                            <input
+                              id="app-school"
+                              type="text"
+                              value={schoolName}
+                              onChange={(e) => setSchoolName(e.target.value)}
+                              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                              required
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                          <div>
+                            <label htmlFor="app-term" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                              Tahun Ajaran / Semester Aktif
+                            </label>
+                            <input
+                              id="app-term"
+                              type="text"
+                              value={academicTerm}
+                              onChange={(e) => setAcademicTerm(e.target.value)}
+                              placeholder="Semester Gasal 2026/2027"
+                              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                              required
+                            />
+                          </div>
+                          <div>
+                            <label htmlFor="app-footer" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                              Teks Footer Portal (Semua Halaman)
+                            </label>
+                            <input
+                              id="app-footer"
+                              type="text"
+                              value={footerText}
+                              onChange={(e) => setFooterText(e.target.value)}
+                              placeholder="Misal: © 2026 SMK N 2 Malinau · Portal Resmi"
+                              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label htmlFor="app-headline" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                            Judul Slogan / Banner Halaman Masuk
+                          </label>
+                          <input
+                            id="app-headline"
+                            type="text"
+                            value={heroHeadline}
+                            onChange={(e) => setHeroHeadline(e.target.value)}
+                            placeholder="Portal Presensi, Perizinan & Pembelajaran Digital"
+                            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                          />
+                        </div>
+
+                        <div>
+                          <label htmlFor="app-hero-desc" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                            Deskripsi Banner Halaman Masuk
+                          </label>
+                          <textarea
+                            id="app-hero-desc"
+                            rows={3}
+                            value={heroDescription}
+                            onChange={(e) => setHeroDescription(e.target.value)}
+                            placeholder="Deskripsi singkat fitur portal sekolah di banner halaman masuk..."
+                            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                          <div>
+                            <label htmlFor="app-primary" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                              Warna Aksen Global (Tombol &amp; Highlight)
+                            </label>
+                            <div className="flex items-center gap-2">
+                              <input
+                                id="app-primary"
+                                type="color"
+                                value={primaryColor}
+                                onChange={(e) => setPrimaryColor(e.target.value.toUpperCase())}
+                                className="h-9 w-12 rounded border border-slate-300 cursor-pointer"
+                              />
+                              <input
+                                type="text"
+                                aria-label="Kode hex warna utama"
+                                value={primaryColor}
+                                onChange={(e) => setPrimaryColor(e.target.value.toUpperCase())}
+                                className="flex-1 px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                              />
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                              {['#0F2A4A', '#1D4ED8', '#0F766E', '#7C3AED', '#0369A1'].map((hex) => (
+                                <button
+                                  key={hex}
+                                  type="button"
+                                  onClick={() => setPrimaryColor(hex)}
+                                  className="px-2 py-0.5 text-[10px] font-mono rounded border border-slate-300 bg-slate-50 hover:bg-slate-100"
+                                >
+                                  {hex}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div>
+                            <label htmlFor="app-sidebar" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                              Warna Sidebar &amp; Header Global
+                            </label>
+                            <div className="flex items-center gap-2">
+                              <input
+                                id="app-sidebar"
+                                type="color"
+                                value={sidebarColor}
+                                onChange={(e) => setSidebarColor(e.target.value.toUpperCase())}
+                                className="h-9 w-12 rounded border border-slate-300 cursor-pointer"
+                              />
+                              <input
+                                type="text"
+                                aria-label="Kode hex warna sidebar"
+                                value={sidebarColor}
+                                onChange={(e) => setSidebarColor(e.target.value.toUpperCase())}
+                                className="flex-1 px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                              />
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                              {['#0F2A4A', '#111827', '#134E4A', '#312E81', '#3F1D2B'].map((hex) => (
+                                <button
+                                  key={hex}
+                                  type="button"
+                                  onClick={() => setSidebarColor(hex)}
+                                  className="px-2 py-0.5 text-[10px] font-mono rounded border border-slate-300 bg-slate-50 hover:bg-slate-100"
+                                >
+                                  {hex}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label htmlFor="app-page-bg" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                            Warna Latar Belakang Halaman Masuk &amp; Global
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <input
+                              id="app-page-bg"
+                              type="color"
+                              value={pageBackgroundColor}
+                              onChange={(e) => setPageBackgroundColor(e.target.value.toUpperCase())}
+                              className="h-9 w-12 rounded border border-slate-300 cursor-pointer"
+                            />
+                            <input
+                              type="text"
+                              aria-label="Kode hex latar belakang halaman"
+                              value={pageBackgroundColor}
+                              onChange={(e) => setPageBackgroundColor(e.target.value.toUpperCase())}
+                              className="flex-1 px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                            />
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                            {['#F4F6F9', '#EEF2FF', '#ECFEFF', '#F0FDF4', '#FFFBEB'].map((hex) => (
+                              <button
+                                key={hex}
+                                type="button"
+                                onClick={() => setPageBackgroundColor(hex)}
+                                className="px-2 py-0.5 text-[10px] font-mono rounded border border-slate-300 bg-slate-50 hover:bg-slate-100"
+                              >
+                                {hex}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label htmlFor="app-hero-bg-upload" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                            Gambar Latar Belakang Banner Halaman Masuk (PNG, JPG, WEBP, SVG — maks 2 MB)
+                          </label>
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            <label
+                              htmlFor="app-hero-bg-upload"
+                              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold border border-slate-300 rounded-md bg-slate-50 hover:bg-slate-100 cursor-pointer"
+                            >
+                              <ImagePlus className="w-4 h-4" aria-hidden="true" />
+                              <span>Pilih Foto Latar Belakang</span>
+                            </label>
+                            <input
+                              id="app-hero-bg-upload"
+                              type="file"
+                              accept=".png,.jpg,.jpeg,.webp,.svg"
+                              onChange={handleHeroBgFileChange}
+                              className="sr-only"
+                            />
+                            <button
+                              type="button"
+                              onClick={handleUseGradientHeroBg}
+                              disabled={savingAppearance}
+                              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border rounded-md ${
+                                heroBgMode === 'gradient' && !heroBgFile
+                                  ? 'bg-slate-900 text-white border-slate-900'
+                                  : 'border-slate-300 hover:bg-slate-50 text-slate-700'
+                              }`}
+                            >
+                              <span>Gunakan Gradien Warna</span>
+                            </button>
+                            {(branding.heroBackgroundUrl || heroBgFile) && (
+                              <button
+                                type="button"
+                                onClick={handleResetHeroBg}
+                                disabled={savingAppearance}
+                                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-300 rounded-md hover:bg-slate-50 text-slate-700"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>Reset Latar Bawaan</span>
+                              </button>
+                            )}
+                          </div>
+                          {heroBgFile && (
+                            <div className="mt-1.5 text-xs text-emerald-700 font-medium">
+                              Foto latar siap disimpan: {heroBgFile.name}
+                            </div>
+                          )}
+                        </div>
+
+                        <div>
+                          <label htmlFor="app-logo-upload" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                            Unggah Logo Sekolah Baru (PNG, JPG, WEBP, SVG — maks 2 MB)
+                          </label>
+                          <div className="flex flex-wrap items-center gap-3">
+                            <label
+                              htmlFor="app-logo-upload"
+                              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold border border-slate-300 rounded-md bg-slate-50 hover:bg-slate-100 cursor-pointer"
+                            >
+                              <ImagePlus className="w-4 h-4" aria-hidden="true" />
+                              <span>Pilih Berkas Logo</span>
+                            </label>
+                            <input
+                              id="app-logo-upload"
+                              type="file"
+                              accept=".png,.jpg,.jpeg,.webp,.svg"
+                              onChange={handleLogoFileChange}
+                              className="sr-only"
+                            />
+                            {logoFile && (
+                              <span className="text-xs text-emerald-700 font-medium">
+                                Siap disimpan: {logoFile.name}
+                              </span>
+                            )}
+                            {branding.logoUrl && (
+                              <button
+                                type="button"
+                                onClick={handleResetLogo}
+                                disabled={savingAppearance}
+                                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-300 rounded-md hover:bg-slate-50 text-slate-700"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>Reset Logo Bawaan</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </>
+                    ) : activeRoleTheme ? (
+                      <>
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                          <div className="text-xs text-slate-600">
+                            Menyesuaikan tampilan khusus untuk{' '}
+                            <span className="font-semibold text-slate-900">
+                              {scopeTabs.find((s) => s.id === appearanceScope)?.label}
+                            </span>{' '}
+                            dan kartu akses di Halaman Masuk.
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                updateRoleThemeField(appearanceScope, 'primaryColor', primaryColor);
+                                updateRoleThemeField(appearanceScope, 'sidebarColor', sidebarColor);
+                                updateRoleThemeField(
+                                  appearanceScope,
+                                  'pageBackgroundColor',
+                                  pageBackgroundColor,
+                                );
+                              }}
+                              className="px-2.5 py-1 text-xs font-medium border border-slate-300 rounded bg-slate-50 hover:bg-slate-100 whitespace-nowrap"
+                            >
+                              Samakan Warna Global
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingAppearance}
+                              onClick={() => void handleResetRoleTheme(appearanceScope)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border border-slate-300 rounded hover:bg-slate-50 text-slate-700 whitespace-nowrap"
+                            >
+                              <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                              <span>Reset Peran</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label htmlFor="role-portal-label" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                            Nama / Judul Portal Peran
+                          </label>
+                          <input
+                            id="role-portal-label"
+                            type="text"
+                            value={activeRoleTheme.portalLabel}
+                            onChange={(e) =>
+                              updateRoleThemeField(appearanceScope, 'portalLabel', e.target.value)
+                            }
+                            placeholder="Misal: Portal Guru & Wali Kelas"
+                            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                            required
+                          />
+                        </div>
+
+                        <div>
+                          <label htmlFor="role-welcome-title" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                            Judul Header Sambutan di Halaman Kerja
+                          </label>
+                          <input
+                            id="role-welcome-title"
+                            type="text"
+                            value={activeRoleTheme.welcomeTitle}
+                            onChange={(e) =>
+                              updateRoleThemeField(appearanceScope, 'welcomeTitle', e.target.value)
+                            }
+                            placeholder="Kosongkan bila tidak ingin menampilkan banner sambutan"
+                            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                          />
+                        </div>
+
+                        <div>
+                          <label htmlFor="role-welcome-subtitle" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                            Deskripsi Sambutan &amp; Ringkasan Peran (Juga Tampil di Halaman Masuk)
+                          </label>
+                          <textarea
+                            id="role-welcome-subtitle"
+                            rows={3}
+                            value={activeRoleTheme.welcomeSubtitle}
+                            onChange={(e) =>
+                              updateRoleThemeField(appearanceScope, 'welcomeSubtitle', e.target.value)
+                            }
+                            placeholder="Deskripsi panduan singkat untuk peran ini..."
+                            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                          <div>
+                            <label htmlFor="role-primary" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                              Warna Tombol &amp; Aksen Peran
+                            </label>
+                            <div className="flex items-center gap-2">
+                              <input
+                                id="role-primary"
+                                type="color"
+                                value={activeRoleTheme.primaryColor || '#0F2A4A'}
+                                onChange={(e) =>
+                                  updateRoleThemeField(
+                                    appearanceScope,
+                                    'primaryColor',
+                                    e.target.value.toUpperCase(),
+                                  )
+                                }
+                                className="h-9 w-12 rounded border border-slate-300 cursor-pointer"
+                              />
+                              <input
+                                type="text"
+                                aria-label="Kode hex warna tombol peran"
+                                value={activeRoleTheme.primaryColor}
+                                onChange={(e) =>
+                                  updateRoleThemeField(
+                                    appearanceScope,
+                                    'primaryColor',
+                                    e.target.value.toUpperCase(),
+                                  )
+                                }
+                                className="flex-1 px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                              />
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                              {['#0F2A4A', '#1D4ED8', '#0F766E', '#047857', '#B45309'].map((hex) => (
+                                <button
+                                  key={hex}
+                                  type="button"
+                                  onClick={() => updateRoleThemeField(appearanceScope, 'primaryColor', hex)}
+                                  className="px-2 py-0.5 text-[10px] font-mono rounded border border-slate-300 bg-slate-50 hover:bg-slate-100"
+                                >
+                                  {hex}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div>
+                            <label htmlFor="role-sidebar" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                              Warna Sidebar Menu Peran
+                            </label>
+                            <div className="flex items-center gap-2">
+                              <input
+                                id="role-sidebar"
+                                type="color"
+                                value={activeRoleTheme.sidebarColor || '#0F2A4A'}
+                                onChange={(e) =>
+                                  updateRoleThemeField(
+                                    appearanceScope,
+                                    'sidebarColor',
+                                    e.target.value.toUpperCase(),
+                                  )
+                                }
+                                className="h-9 w-12 rounded border border-slate-300 cursor-pointer"
+                              />
+                              <input
+                                type="text"
+                                aria-label="Kode hex warna sidebar peran"
+                                value={activeRoleTheme.sidebarColor}
+                                onChange={(e) =>
+                                  updateRoleThemeField(
+                                    appearanceScope,
+                                    'sidebarColor',
+                                    e.target.value.toUpperCase(),
+                                  )
+                                }
+                                className="flex-1 px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                              />
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                              {['#0F2A4A', '#111827', '#134E4A', '#1E3A8A', '#3B0764'].map((hex) => (
+                                <button
+                                  key={hex}
+                                  type="button"
+                                  onClick={() => updateRoleThemeField(appearanceScope, 'sidebarColor', hex)}
+                                  className="px-2 py-0.5 text-[10px] font-mono rounded border border-slate-300 bg-slate-50 hover:bg-slate-100"
+                                >
+                                  {hex}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label htmlFor="role-page-bg" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                            Warna Latar Halaman Kerja Peran
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <input
+                              id="role-page-bg"
+                              type="color"
+                              value={activeRoleTheme.pageBackgroundColor || '#F4F6F9'}
+                              onChange={(e) =>
+                                updateRoleThemeField(
+                                  appearanceScope,
+                                  'pageBackgroundColor',
+                                  e.target.value.toUpperCase(),
+                                )
+                              }
+                              className="h-9 w-12 rounded border border-slate-300 cursor-pointer"
+                            />
+                            <input
+                              type="text"
+                              aria-label="Kode hex latar belakang peran"
+                              value={activeRoleTheme.pageBackgroundColor}
+                              onChange={(e) =>
+                                updateRoleThemeField(
+                                  appearanceScope,
+                                  'pageBackgroundColor',
+                                  e.target.value.toUpperCase(),
+                                )
+                              }
+                              className="flex-1 px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                            />
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                            {['#F4F6F9', '#EEF2FF', '#ECFEFF', '#F0FDF4', '#FFFBEB'].map((hex) => (
+                              <button
+                                key={hex}
+                                type="button"
+                                onClick={() =>
+                                  updateRoleThemeField(appearanceScope, 'pageBackgroundColor', hex)
+                                }
+                                className="px-2 py-0.5 text-[10px] font-mono rounded border border-slate-300 bg-slate-50 hover:bg-slate-100"
+                              >
+                                {hex}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label htmlFor="role-banner-upload" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                            Gambar Latar Header Sambutan Peran (Opsional — maks 2 MB)
+                          </label>
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            <label
+                              htmlFor="role-banner-upload"
+                              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold border border-slate-300 rounded-md bg-slate-50 hover:bg-slate-100 cursor-pointer"
+                            >
+                              <ImagePlus className="w-4 h-4" aria-hidden="true" />
+                              <span>Pilih Foto Header Peran</span>
+                            </label>
+                            <input
+                              id="role-banner-upload"
+                              type="file"
+                              accept=".png,.jpg,.jpeg,.webp,.svg"
+                              onChange={(e) => void handleRoleBannerFileChange(appearanceScope, e)}
+                              className="sr-only"
+                            />
+                            {(activeRoleBannerPreview || activeRoleTheme.bannerBackgroundUrl) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRoleBannerFile(null);
+                                  updateRoleThemeField(appearanceScope, 'bannerBackgroundUrl', '');
+                                }}
+                                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-300 rounded-md hover:bg-slate-50 text-slate-700"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>Gunakan Gradien Warna Saja</span>
+                              </button>
+                            )}
+                          </div>
+                          {roleBannerFile?.role === appearanceScope && (
+                            <div className="mt-1.5 text-xs text-emerald-700 font-medium">
+                              Foto header siap disimpan: {roleBannerFile.name}
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    ) : null}
+
+                    <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                      <span className="text-xs text-slate-500">
+                        Menyimpan ke database dan langsung diterapkan ke semua pengguna.
+                      </span>
+                      <button
+                        type="submit"
+                        disabled={savingAppearance}
+                        className="px-5 py-2.5 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-60 whitespace-nowrap"
+                      >
+                        {savingAppearance ? 'Menyimpan...' : 'Simpan Semua Tampilan'}
+                      </button>
+                    </div>
+                  </form>
+                </section>
+
+                <section className="lg:col-span-5 bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-display font-semibold text-sm text-slate-900">
+                      Pratinjau Langsung ({scopeTabs.find((s) => s.id === appearanceScope)?.label})
+                    </h3>
+                  </div>
+
+                  <div className="rounded-lg overflow-hidden border border-slate-200">
+                    <div
+                      className="p-4 text-white flex items-center justify-between gap-3"
+                      style={{ backgroundColor: previewSidebar }}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <AcademicCrest
+                          className="w-9 h-9"
+                          logoUrl={logoFile ? logoFile.base64 : branding.logoUrl}
+                        />
+                        <div className="min-w-0">
+                          <div className="font-display font-bold text-sm text-white truncate">
+                            {portalTitle || branding.portalTitle}
+                          </div>
+                          <div className="text-xs text-slate-300 truncate">
+                            {activeRoleTheme ? activeRoleTheme.portalLabel : schoolName || branding.schoolName}
+                          </div>
+                        </div>
+                      </div>
+                      <span className="text-[11px] text-slate-200 shrink-0">{academicTerm}</span>
+                    </div>
+
+                    <div className="p-4 space-y-3" style={{ backgroundColor: previewBg }}>
+                      {appearanceScope === 'global' ? (
+                        <div
+                          className="relative rounded-md overflow-hidden border border-slate-200"
+                          style={
+                            heroBgMode === 'gradient' && !heroBgFile
+                              ? {
+                                  background: `linear-gradient(135deg, ${previewSidebar} 0%, ${previewPrimary} 100%)`,
+                                }
+                              : undefined
+                          }
+                        >
+                          {heroBgMode === 'gradient' && !heroBgFile ? (
+                            <div className="w-full h-40" aria-hidden="true" />
+                          ) : (
+                            <img
+                              src={
+                                heroBgFile?.base64 ||
+                                (branding.heroBackgroundUrl && branding.heroBackgroundUrl !== 'none'
+                                  ? branding.heroBackgroundUrl
+                                  : '/src/assets/images/campus_portal_hero_1796636306839.jpg')
+                              }
+                              alt="Pratinjau Latar Belakang Banner"
+                              className="w-full h-40 object-cover"
+                            />
+                          )}
+                          <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/55 to-slate-950/15 flex flex-col justify-end p-4">
+                            <div className="text-[10px] font-medium text-amber-300 mb-1">
+                              {schoolName || branding.schoolName} · Portal Akademik Terpadu
+                            </div>
+                            <div className="font-display font-bold text-sm text-white leading-snug">
+                              {heroHeadline || branding.heroHeadline}
+                            </div>
+                            <p className="text-[11px] text-slate-200 mt-1 line-clamp-2">
+                              {heroDescription || branding.heroDescription}
+                            </p>
+                          </div>
+                        </div>
+                      ) : activeRoleTheme ? (
+                        <div
+                          className="relative rounded-md overflow-hidden border border-slate-200 text-white"
+                          style={{
+                            background: `linear-gradient(135deg, ${previewSidebar} 0%, ${previewPrimary} 100%)`,
+                          }}
+                        >
+                          {activeRoleBannerPreview && activeRoleBannerPreview !== 'none' && (
+                            <img
+                              src={activeRoleBannerPreview}
+                              alt="Pratinjau Header Peran"
+                              className="absolute inset-0 w-full h-full object-cover"
+                            />
+                          )}
+                          <div
+                            className={`relative p-4 space-y-1 ${
+                              activeRoleBannerPreview && activeRoleBannerPreview !== 'none'
+                                ? 'bg-slate-950/75'
+                                : 'bg-slate-950/15'
+                            }`}
+                          >
+                            <div className="text-[10px] font-medium text-amber-300">
+                              {schoolName || branding.schoolName} · {activeRoleTheme.portalLabel}
+                            </div>
+                            <div className="font-display font-bold text-sm text-white">
+                              {activeRoleTheme.welcomeTitle || '(Header Sambutan Dinonaktifkan)'}
+                            </div>
+                            <p className="text-[11px] text-slate-200 line-clamp-3">
+                              {activeRoleTheme.welcomeSubtitle}
+                            </p>
+                          </div>
+                        </div>
+                      ) : null}
+
+                      <div className="p-3 bg-white rounded border border-slate-200 flex items-center justify-between gap-3">
+                        <span className="text-xs text-slate-600">Contoh Tombol Aktif:</span>
+                        <span
+                          className="px-3.5 py-1.5 rounded text-xs font-semibold text-white"
+                          style={{ backgroundColor: previewPrimary }}
+                        >
+                          {activeRoleTheme ? activeRoleTheme.portalLabel : portalTitle || 'SIAKAD'}
+                        </span>
+                      </div>
+
+                      <div className="text-center text-[11px] text-slate-500 pt-1">
+                        Footer: {footerText.trim() || `${portalTitle || branding.portalTitle} · ${schoolName || branding.schoolName}`}
+                      </div>
+                    </div>
+                  </div>
+                </section>
+              </div>
+            );
+          })()}
 
           {activeTab === 'tugas' && (
             <div className="space-y-6">

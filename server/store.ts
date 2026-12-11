@@ -371,10 +371,53 @@ export function createInitialSeed(): SchoolDatabase {
       heroDescription:
         'Sistem terpadu bergaya E-Learning untuk presensi QR & radius lokasi sekolah, pengajuan izin digital, notifikasi orang tua, pembinaan BK, serta pre-test dan pengumpulan tugas.',
       heroBackgroundUrl: '',
+      footerText: '',
       pageBackgroundColor: '#F4F6F9',
       primaryColor: '#0F2A4A',
       sidebarColor: '#0F2A4A',
       logoUrl: '',
+      roleThemes: {
+        siswa: {
+          portalLabel: 'Portal Siswa / Mahasiswa',
+          welcomeTitle: 'Ruang Belajar & Presensi Siswa',
+          welcomeSubtitle:
+            'Masuk dengan NISN untuk presensi QR & radius sekolah, pengajuan izin, pre-test ber-timer, unggah tugas, dan pengumuman guru.',
+          primaryColor: '#0F2A4A',
+          sidebarColor: '#0F2A4A',
+          pageBackgroundColor: '#F4F6F9',
+          bannerBackgroundUrl: '',
+        },
+        guru: {
+          portalLabel: 'Portal Guru, Wali Kelas & BK',
+          welcomeTitle: 'Ruang Kerja Guru, Wali Kelas & Piket/BK',
+          welcomeSubtitle:
+            'Kelola sesi QR Code 30 detik & sandi acak, presensi kelas, persetujuan izin, catatan pembinaan BK, serta soal pre-test.',
+          primaryColor: '#0F2A4A',
+          sidebarColor: '#0F2A4A',
+          pageBackgroundColor: '#F4F6F9',
+          bannerBackgroundUrl: '',
+        },
+        orang_tua: {
+          portalLabel: 'Portal Orang Tua / Wali',
+          welcomeTitle: 'Pantau Kehadiran & Perizinan Putra-Putri',
+          welcomeSubtitle:
+            'Menerima pemberitahuan ketidakhadiran siswa secara langsung, memantau rekap kehadiran anak, dan mengajukan izin dengan lampiran surat.',
+          primaryColor: '#0F2A4A',
+          sidebarColor: '#0F2A4A',
+          pageBackgroundColor: '#F4F6F9',
+          bannerBackgroundUrl: '',
+        },
+        admin: {
+          portalLabel: 'Portal Administrator',
+          welcomeTitle: 'Pusat Kendali & Tata Kelola Sekolah',
+          welcomeSubtitle:
+            'Pengaturan lokasi realtime Google Maps & radius sekolah, kustomisasi tampilan seluruh peran, kelola akun, serta laporan bulanan.',
+          primaryColor: '#0F2A4A',
+          sidebarColor: '#0F2A4A',
+          pageBackgroundColor: '#F4F6F9',
+          bannerBackgroundUrl: '',
+        },
+      },
       latitude: -7.7872,
       longitude: 110.4085,
       radiusMeters: 150,

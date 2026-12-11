@@ -210,7 +210,7 @@ test('Express API app handles health, branding, login, and admin operations end-
     assert.equal(bearerSessionJson.authenticated, true);
     assert.equal(bearerSessionJson.user.username, 'ADmin28');
 
-    // Admin can customize hero background image, page background color, and hero description
+    // Admin can customize hero background image, page background color, hero description, footerText, and per-role themes
     const svgBg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"></svg>').toString(
       'base64',
     );
@@ -223,21 +223,69 @@ test('Express API app handles health, branding, login, and admin operations end-
       body: JSON.stringify({
         heroDescription: 'Deskripsi Latar Kustom',
         pageBackgroundColor: '#EEF2FF',
+        footerText: 'Portal Resmi SMK Uji Coba',
         heroBgName: 'campus-custom.svg',
         heroBgBase64: `data:image/svg+xml;base64,${svgBg}`,
+        roleThemes: {
+          guru: {
+            portalLabel: 'Portal Pendidik Kustom',
+            welcomeTitle: 'Selamat Mengajar Bapak/Ibu',
+            welcomeSubtitle: 'Kelola presensi & tugas dengan mudah.',
+            primaryColor: '#0F766E',
+            sidebarColor: '#134E4A',
+            pageBackgroundColor: '#F0FDFA',
+          },
+          orang_tua: {
+            portalLabel: 'Portal Wali Murid',
+            welcomeTitle: 'Pantau Kehadiran Ananda',
+            welcomeSubtitle: 'Laporan harian langsung dari sekolah.',
+            primaryColor: '#7C3AED',
+            sidebarColor: '#4C1D95',
+            pageBackgroundColor: '#F5F3FF',
+          },
+        },
+        roleBannerTarget: 'guru',
+        roleBannerName: 'guru-banner.svg',
+        roleBannerBase64: `data:image/svg+xml;base64,${svgBg}`,
       }),
     });
     assert.equal(appRes.status, 200);
     const appJson = (await appRes.json()) as {
-      branding: { heroDescription: string; pageBackgroundColor: string; heroBackgroundUrl: string };
+      branding: {
+        heroDescription: string;
+        pageBackgroundColor: string;
+        heroBackgroundUrl: string;
+        footerText?: string;
+        roleThemes?: Record<string, { portalLabel?: string; welcomeTitle?: string; primaryColor?: string; bannerBackgroundUrl?: string }>;
+      };
     };
     assert.equal(appJson.branding.heroDescription, 'Deskripsi Latar Kustom');
     assert.equal(appJson.branding.pageBackgroundColor, '#EEF2FF');
+    assert.equal(appJson.branding.footerText, 'Portal Resmi SMK Uji Coba');
     assert.ok(appJson.branding.heroBackgroundUrl.startsWith('/api/public/background/'));
+    assert.equal(appJson.branding.roleThemes?.guru?.portalLabel, 'Portal Pendidik Kustom');
+    assert.equal(appJson.branding.roleThemes?.guru?.welcomeTitle, 'Selamat Mengajar Bapak/Ibu');
+    assert.equal(appJson.branding.roleThemes?.guru?.primaryColor, '#0F766E');
+    assert.ok(appJson.branding.roleThemes?.guru?.bannerBackgroundUrl?.startsWith('/api/public/background/'));
+    assert.equal(appJson.branding.roleThemes?.orang_tua?.portalLabel, 'Portal Wali Murid');
+    assert.equal(appJson.branding.roleThemes?.orang_tua?.primaryColor, '#7C3AED');
 
     const bgImgRes = await fetch(`${baseUrl}${appJson.branding.heroBackgroundUrl}`);
     assert.equal(bgImgRes.status, 200);
     assert.ok((bgImgRes.headers.get('content-type') ?? '').includes('image/svg+xml'));
+
+    const guruBannerRes = await fetch(`${baseUrl}${appJson.branding.roleThemes!.guru!.bannerBackgroundUrl!}`);
+    assert.equal(guruBannerRes.status, 200);
+    assert.ok((guruBannerRes.headers.get('content-type') ?? '').includes('image/svg+xml'));
+
+    const publicBrandingRes = await fetch(`${baseUrl}/api/branding`);
+    assert.equal(publicBrandingRes.status, 200);
+    const publicBrandingJson = (await publicBrandingRes.json()) as {
+      branding: { footerText?: string; roleThemes?: Record<string, { portalLabel?: string }> };
+    };
+    assert.equal(publicBrandingJson.branding.footerText, 'Portal Resmi SMK Uji Coba');
+    assert.equal(publicBrandingJson.branding.roleThemes?.guru?.portalLabel, 'Portal Pendidik Kustom');
+    assert.equal(publicBrandingJson.branding.roleThemes?.orang_tua?.portalLabel, 'Portal Wali Murid');
 
     const meRes = await fetch(`${baseUrl}/api/auth/me`, {
       headers: { Cookie: cookiePair },

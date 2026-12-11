@@ -111,6 +111,8 @@ function buildPortalSettingsDoc(settings: SchoolGeofenceSettings, uid: string) {
     heroHeadline: safeText(settings.heroHeadline, 200, 'Portal Presensi & Pembelajaran Digital'),
     heroDescription: safeText(settings.heroDescription, 600, ''),
     heroBackgroundUrl: safeAssetUrl(settings.heroBackgroundUrl),
+    footerText: safeText(settings.footerText, 240, ''),
+    roleThemesJson: JSON.stringify(settings.roleThemes ?? {}).slice(0, 8000),
     pageBackgroundColor: isHexColor(settings.pageBackgroundColor ?? '')
       ? (settings.pageBackgroundColor as string).trim()
       : '#F4F6F9',
@@ -172,6 +174,8 @@ export function computeAdminSyncFingerprint(data: AdminSyncPayload): string {
       heroHeadline: settings.heroHeadline,
       heroDescription: settings.heroDescription ?? '',
       heroBackgroundUrl: safeAssetUrl(settings.heroBackgroundUrl),
+      footerText: settings.footerText ?? '',
+      roleThemes: settings.roleThemes ?? {},
       pageBackgroundColor: settings.pageBackgroundColor ?? '#F4F6F9',
       primaryColor: settings.primaryColor,
       sidebarColor: settings.sidebarColor,
@@ -532,6 +536,17 @@ export async function loadAdminDataFromFirestore(firebaseUser: User): Promise<Cl
     const settingsSnap = await getDoc(doc(db, 'admins', uid, 'portal_settings', 'main'));
     if (settingsSnap.exists()) {
       const raw = settingsSnap.data();
+      let parsedRoleThemes: SchoolGeofenceSettings['roleThemes'] | undefined;
+      if (typeof raw.roleThemesJson === 'string' && raw.roleThemesJson.trim()) {
+        try {
+          const obj = JSON.parse(raw.roleThemesJson) as SchoolGeofenceSettings['roleThemes'];
+          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+            parsedRoleThemes = obj;
+          }
+        } catch {
+          // Ignore malformed roleThemesJson
+        }
+      }
       settings = {
         schoolName: String(raw.schoolName ?? ''),
         academicTerm: String(raw.academicTerm ?? ''),
@@ -539,6 +554,8 @@ export async function loadAdminDataFromFirestore(firebaseUser: User): Promise<Cl
         heroHeadline: String(raw.heroHeadline ?? ''),
         heroDescription: typeof raw.heroDescription === 'string' ? raw.heroDescription : '',
         heroBackgroundUrl: typeof raw.heroBackgroundUrl === 'string' ? raw.heroBackgroundUrl : '',
+        footerText: typeof raw.footerText === 'string' ? raw.footerText : '',
+        roleThemes: parsedRoleThemes,
         pageBackgroundColor: typeof raw.pageBackgroundColor === 'string' ? raw.pageBackgroundColor : '#F4F6F9',
         primaryColor: String(raw.primaryColor ?? '#0F2A4A'),
         sidebarColor: String(raw.sidebarColor ?? '#0F2A4A'),
