@@ -27,13 +27,11 @@ import {
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
   apiRequest,
-  downloadAdminBackup,
+  clearLegacyAdminDeviceSnapshots,
   downloadAuthenticatedUpload,
   downloadCsv,
-  readAdminBrowserSnapshot,
   readFileAsBase64,
   readStoredTab,
-  writeAdminBrowserSnapshot,
   writeStoredTab,
 } from '../api/client.ts';
 import {
@@ -160,6 +158,13 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const feedbackRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (feedback && feedbackRef.current) {
+      feedbackRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [feedback]);
 
   // Geofencing settings state
   const [schoolName, setSchoolName] = useState('');
@@ -235,7 +240,6 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   const [savingSchedule, setSavingSchedule] = useState(false);
   const [savingReset, setSavingReset] = useState(false);
   const [savingAdminPass, setSavingAdminPass] = useState(false);
-  const [restoringBackup, setRestoringBackup] = useState(false);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
 
   const [editingClassId, setEditingClassId] = useState<string | null>(null);
@@ -260,17 +264,10 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   const [studentClassFilter, setStudentClassFilter] = useState('ALL');
   const [inspectedStudentNis, setInspectedStudentNis] = useState<string | null>(null);
 
-  // Live database viewer & browser mirror backup state (zero extra login required)
+  // Live database viewer state
   const [dbTable, setDbTable] = useState<DbTableKey>('all');
   const [dbSearch, setDbSearch] = useState('');
   const [dbLastRefreshedAt, setDbLastRefreshedAt] = useState<string>('');
-  const [browserSnapshotSavedAt, setBrowserSnapshotSavedAt] = useState<string | null>(() => {
-    const existing = readAdminBrowserSnapshot<AdminSyncPayload>();
-    return existing ? existing.savedAt : null;
-  });
-  const [restoringBrowserSnapshot, setRestoringBrowserSnapshot] = useState(false);
-  const [showOptionalCloud, setShowOptionalCloud] = useState(false);
-  const browserHydratedRef = useRef<boolean>(false);
 
   // Firebase Firestore cloud persistence state (optional cross-device sync)
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
@@ -346,6 +343,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   }, []);
 
   useEffect(() => {
+    clearLegacyAdminDeviceSnapshots();
     loadData();
   }, [loadData]);
 
@@ -373,93 +371,6 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       attendances: d.attendances,
     };
   }, []);
-
-  const handleRestoreFromBrowserSnapshot = useCallback(
-    async (silent = false) => {
-      const snapshot = readAdminBrowserSnapshot<AdminSyncPayload>();
-      if (!snapshot) {
-        if (!silent) {
-          setFeedback({
-            type: 'err',
-            text: 'Belum ada cadangan otomatis tersimpan di peramban ini.',
-          });
-        }
-        return false;
-      }
-      setRestoringBrowserSnapshot(true);
-      try {
-        await apiRequest('/api/admin/sync-firestore', {
-          method: 'POST',
-          body: JSON.stringify(snapshot.payload),
-        });
-        await refreshBranding();
-        await loadData({ syncForms: true });
-        if (!silent) {
-          setFeedback({
-            type: 'ok',
-            text: `Data sekolah berhasil dipulihkan dari snapshot peramban (${snapshot.payload.classes.length} kelas, ${snapshot.payload.teachers.length} guru, ${snapshot.payload.students.length} siswa).`,
-          });
-        }
-        return true;
-      } catch (err) {
-        if (!silent) {
-          setFeedback({
-            type: 'err',
-            text: err instanceof Error ? err.message : 'Gagal memulihkan data dari snapshot peramban.',
-          });
-        }
-        return false;
-      } finally {
-        setRestoringBrowserSnapshot(false);
-      }
-    },
-    [loadData, refreshBranding],
-  );
-
-  // Automatic zero-login browser snapshot mirror & recovery on ephemeral serverless resets
-  useEffect(() => {
-    if (!data) return;
-    const payload = buildSyncPayload(data);
-    const hasContent =
-      payload.classes.length > 0 ||
-      payload.teachers.length > 0 ||
-      payload.students.length > 0 ||
-      payload.schedules.length > 0 ||
-      payload.tasks.length > 0 ||
-      payload.announcements.length > 0 ||
-      payload.attendances.length > 0;
-
-    if (!browserHydratedRef.current) {
-      browserHydratedRef.current = true;
-      if (data.persistenceMode === 'tmp-ephemeral' && !hasContent) {
-        const existing = readAdminBrowserSnapshot<AdminSyncPayload>();
-        if (existing) {
-          void handleRestoreFromBrowserSnapshot(true);
-          return;
-        }
-      }
-    }
-
-    const compactSettings = {
-      ...payload.settings,
-      logoUrl:
-        payload.settings.logoUrl?.startsWith('data:') && payload.settings.logoUrl.length > 250000
-          ? ''
-          : payload.settings.logoUrl,
-      heroBackgroundUrl:
-        payload.settings.heroBackgroundUrl?.startsWith('data:') &&
-        payload.settings.heroBackgroundUrl.length > 250000
-          ? ''
-          : payload.settings.heroBackgroundUrl,
-    };
-
-    const savedAt =
-      writeAdminBrowserSnapshot(payload) ??
-      writeAdminBrowserSnapshot({ ...payload, settings: compactSettings });
-    if (savedAt) {
-      setBrowserSnapshotSavedAt(savedAt);
-    }
-  }, [buildSyncPayload, data, handleRestoreFromBrowserSnapshot]);
 
   const handleManualCloudRestore = useCallback(
     async (silentIfEmpty = false) => {
@@ -497,7 +408,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
         setCloudLastSyncAt(new Date().toLocaleTimeString('id-ID'));
         setFeedback({
           type: 'ok',
-          text: `Data dari Firebase Firestore berhasil dipulihkan (${cloud.classes.length} kelas, ${cloud.teachers.length} guru, ${cloud.students.length} siswa, ${cloud.tasks.length} tugas).`,
+          text: `Data dari Firebase Firestore berhasil dipulihkan (${cloud.classes.length} kelas, ${cloud.teachers.length} guru, ${cloud.students.length} siswa, ${cloud.tasks.length} tugas). Akun baru hasil sinkronisasi cloud menggunakan kata sandi awal = NIP/NISN (atau +123456 jika kurang dari 6 karakter).`,
         });
         return true;
       } catch (err) {
@@ -868,15 +779,26 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   async function handleAddTeacher(e: React.FormEvent) {
     e.preventDefault();
     if (savingTeacher) return;
+    const cleanNip = newTeacherNip.trim();
+    const cleanName = newTeacherName.trim();
+    const cleanPass = newTeacherPass.trim();
+    if (!cleanNip || !cleanName) {
+      setFeedback({ type: 'err', text: 'NIP / Kode Guru dan nama lengkap wajib diisi.' });
+      return;
+    }
+    if (cleanPass.length < 6) {
+      setFeedback({ type: 'err', text: 'Kata sandi guru minimal 6 karakter (spasi di awal/akhir tidak dihitung).' });
+      return;
+    }
     setSavingTeacher(true);
     setFeedback(null);
     try {
       await apiRequest('/api/admin/teachers', {
         method: 'POST',
         body: JSON.stringify({
-          nip: newTeacherNip,
-          name: newTeacherName,
-          password: newTeacherPass,
+          nip: cleanNip,
+          name: cleanName,
+          password: cleanPass,
           isHomeroom: newTeacherHomeroom,
           isPicketOrBk: newTeacherPicket,
         }),
@@ -884,7 +806,10 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       setNewTeacherNip('');
       setNewTeacherName('');
       setNewTeacherPass('');
-      setFeedback({ type: 'ok', text: 'Akun Guru baru berhasil dibuat dan tersimpan permanen.' });
+      setFeedback({
+        type: 'ok',
+        text: `Akun Guru "${cleanName}" berhasil dibuat. Login menggunakan Kode "${cleanNip}" atau Nama Lengkap + kata sandi.`,
+      });
       await loadData();
     } catch (err) {
       setFeedback({
@@ -899,19 +824,45 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   async function handleAddStudent(e: React.FormEvent) {
     e.preventDefault();
     if (savingStudent) return;
+    const cleanNis = newNis.trim();
+    const cleanName = newStuName.trim();
+    const cleanPass = newStuPass.trim();
+    const cleanParentName = newParentName.trim();
+    const cleanParentUsername = newParentUsername.trim();
+    const cleanParentPass = newParentPass.trim();
+    if (!newStuClassId) {
+      setFeedback({ type: 'err', text: 'Buat minimal 1 kelas terlebih dahulu sebelum menambahkan siswa.' });
+      return;
+    }
+    if (!cleanNis || !cleanName) {
+      setFeedback({ type: 'err', text: 'NIS / NISN dan nama lengkap siswa wajib diisi.' });
+      return;
+    }
+    if (cleanPass.length < 6) {
+      setFeedback({ type: 'err', text: 'Kata sandi siswa minimal 6 karakter (spasi di awal/akhir tidak dihitung).' });
+      return;
+    }
+    if ((cleanParentName || cleanParentUsername) && (!cleanParentName || !cleanParentUsername)) {
+      setFeedback({ type: 'err', text: 'Jika mengisi akun Orang Tua, Nama Orang Tua dan ID Login Orang Tua wajib diisi lengkap.' });
+      return;
+    }
+    if ((cleanParentName || cleanParentUsername) && cleanParentPass.length > 0 && cleanParentPass.length < 6) {
+      setFeedback({ type: 'err', text: 'Kata sandi Orang Tua minimal 6 karakter.' });
+      return;
+    }
     setSavingStudent(true);
     setFeedback(null);
     try {
       await apiRequest('/api/admin/students', {
         method: 'POST',
         body: JSON.stringify({
-          nis: newNis,
-          name: newStuName,
+          nis: cleanNis,
+          name: cleanName,
           classId: newStuClassId,
-          password: newStuPass,
-          parentName: newParentName,
-          parentUsername: newParentUsername,
-          parentPassword: newParentPass,
+          password: cleanPass,
+          parentName: cleanParentName,
+          parentUsername: cleanParentUsername,
+          parentPassword: cleanParentPass,
         }),
       });
       setNewNis('');
@@ -920,7 +871,10 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       setNewParentName('');
       setNewParentUsername('');
       setNewParentPass('');
-      setFeedback({ type: 'ok', text: 'Data siswa baru berhasil ditambahkan dan tersimpan.' });
+      setFeedback({
+        type: 'ok',
+        text: `Akun Siswa "${cleanName}" berhasil disimpan. Login menggunakan Kode "${cleanNis}" atau Nama Lengkap + kata sandi.`,
+      });
       await loadData();
     } catch (err) {
       setFeedback({
@@ -1230,50 +1184,6 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
     }
   }
 
-  async function handleExportBackup() {
-    setFeedback(null);
-    try {
-      await downloadAdminBackup();
-      setFeedback({ type: 'ok', text: 'Cadangan seluruh data sekolah berhasil diunduh.' });
-    } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Gagal mengunduh cadangan data.',
-      });
-    }
-  }
-
-  async function handleImportBackup(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file || restoringBackup) return;
-    setRestoringBackup(true);
-    setFeedback(null);
-    try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as unknown;
-      const res = await apiRequest<{
-        counts: { classes: number; teachers: number; students: number; attendances: number };
-      }>('/api/admin/backup/restore', {
-        method: 'POST',
-        body: JSON.stringify({ backup: parsed }),
-      });
-      await refreshBranding();
-      await loadData({ syncForms: true });
-      setFeedback({
-        type: 'ok',
-        text: `Data sekolah berhasil dipulihkan (${res.counts.classes} kelas, ${res.counts.teachers} guru, ${res.counts.students} siswa, ${res.counts.attendances} presensi).`,
-      });
-    } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Gagal memulihkan data dari berkas cadangan JSON.',
-      });
-    } finally {
-      setRestoringBackup(false);
-    }
-  }
-
   const pendingResetCount =
     data?.passwordResetRequests?.filter((r) => r.status === 'Menunggu').length ?? 0;
 
@@ -1281,7 +1191,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
     if (data?.persistenceMode === 'postgres') return 'Database PostgreSQL Permanen';
     if (data?.persistenceMode === 'redis') return 'Database Cloud Redis Permanen';
     if (data?.persistenceMode === 'local-file') return 'Database Server Permanen';
-    return 'Database Web + Cadangan Peramban';
+    return 'Database Server Web Langsung';
   }, [data?.persistenceMode]);
 
   const totalDbRecords = useMemo(() => {
@@ -1334,6 +1244,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
     >
       {feedback && (
         <div
+          ref={feedbackRef}
           role={feedback.type === 'err' ? 'alert' : 'status'}
           className={`mb-5 p-3.5 rounded-md border text-sm no-print flex flex-wrap items-center justify-between gap-3 ${
             feedback.type === 'ok'
@@ -1342,19 +1253,29 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
           }`}
         >
           <span>{feedback.text}</span>
-          {feedback.type === 'err' && (
+          <div className="flex items-center gap-2 shrink-0">
+            {feedback.type === 'err' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setLoading(true);
+                  void loadData();
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-white border border-red-300 text-xs font-semibold text-red-800 hover:bg-red-100"
+              >
+                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Coba lagi</span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => {
-                setLoading(true);
-                void loadData();
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-white border border-red-300 text-xs font-semibold text-red-800 hover:bg-red-100 shrink-0"
+              onClick={() => setFeedback(null)}
+              aria-label="Tutup pemberitahuan"
+              className="p-1 rounded hover:bg-black/5"
             >
-              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Coba lagi</span>
+              <X className="w-4 h-4" />
             </button>
-          )}
+          </div>
         </div>
       )}
 
@@ -1416,7 +1337,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                     {data.settings.schoolName}
                   </h2>
                   <p className="text-xs text-slate-600 mt-1">
-                    {persistenceLabel} · Tersimpan otomatis tanpa login tambahan
+                    {persistenceLabel} · Tersimpan otomatis di database (tanpa cadangan perangkat)
                   </p>
                   <p className="text-xs text-slate-500 mt-1">
                     Titik Koordinat Sekolah:{' '}
@@ -1646,7 +1567,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                         Database Langsung Web
                       </h2>
                       <p className="text-xs text-slate-600 mt-0.5">
-                        Seluruh perubahan Admin tersimpan otomatis langsung di web tanpa login tambahan. Pilih tabel di bawah untuk melihat isi database secara langsung.
+                        Seluruh perubahan Admin tersimpan otomatis langsung di database tanpa cadangan di perangkat. Pilih tabel di bawah untuk memeriksa isi database secara langsung.
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -1658,14 +1579,6 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                         <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
                         <span>Muat Ulang Live</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={handleExportBackup}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white rounded-md"
-                      >
-                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>Unduh Cadangan JSON</span>
-                      </button>
                     </div>
                   </div>
 
@@ -1674,7 +1587,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                       <div className="text-xs text-slate-500">Mode Penyimpanan</div>
                       <div className="mt-1 text-sm font-semibold text-slate-900">{persistenceLabel}</div>
                       <div className="mt-0.5 text-xs text-emerald-700 font-medium">
-                        Auto-save aktif tanpa login Google
+                        Auto-save langsung ke database
                       </div>
                     </div>
                     <div className="border border-slate-200 rounded-lg p-4 bg-slate-50/50">
@@ -1696,22 +1609,17 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                       </div>
                     </div>
                     <div className="border border-slate-200 rounded-lg p-4 bg-slate-50/50">
-                      <div className="text-xs text-slate-500">Cadangan Peramban Otomatis</div>
+                      <div className="text-xs text-slate-500">Database Cloud (Firestore)</div>
                       <div className="mt-1 text-lg font-display font-bold font-mono tabular-nums text-slate-900">
-                        {browserSnapshotSavedAt
-                          ? new Date(browserSnapshotSavedAt).toLocaleTimeString('id-ID')
-                          : 'Aktif'}
+                        {cloudSyncing ? 'Menyimpan...' : firebaseUser ? 'Tersambung' : 'Server Aktif'}
                       </div>
-                      {browserSnapshotSavedAt && (
-                        <button
-                          type="button"
-                          disabled={restoringBrowserSnapshot}
-                          onClick={() => void handleRestoreFromBrowserSnapshot(false)}
-                          className="mt-1 text-xs font-semibold text-[var(--brand-primary,#0F2A4A)] hover:underline disabled:opacity-50"
-                        >
-                          {restoringBrowserSnapshot ? 'Memulihkan...' : 'Pulihkan Snapshot Browser'}
-                        </button>
-                      )}
+                      <div className="mt-0.5 text-xs text-slate-500 truncate">
+                        {firebaseUser
+                          ? cloudLastSyncAt
+                            ? `Sinkron ${cloudLastSyncAt}`
+                            : firebaseUser.email
+                          : 'Tersimpan di server tanpa salinan perangkat'}
+                      </div>
                     </div>
                   </div>
                 </section>
@@ -2287,118 +2195,71 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                   )}
                 </section>
 
-                <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+                <section className="bg-white border border-slate-200 rounded-lg p-6">
                   <div className="flex flex-wrap items-center justify-between gap-4">
-                    <div>
+                    <div className="text-xs text-slate-600">
                       <h3 className="font-display font-semibold text-sm text-slate-900">
-                        Cadangan Berkas JSON &amp; Pemulihan Cepat
+                        Database Cloud (Firebase Firestore)
                       </h3>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        Unduh salinan lengkap seluruh tabel database sebagai berkas JSON atau pulihkan kapan saja tanpa akun tambahan.
+                      <p className="mt-0.5">
+                        {firebaseUser
+                          ? `Terhubung sebagai ${firebaseUser.email}${cloudLastSyncAt ? ` · sinkron terakhir ${cloudLastSyncAt}` : ''}. Perubahan Admin tersimpan otomatis ke database server dan cloud Firestore tanpa cadangan di perangkat.`
+                          : 'Seluruh data tersimpan langsung di database server tanpa cadangan perangkat. Hubungkan akun Google bila ingin menyinkronkan database ini langsung ke cloud Firebase Firestore.'}
                       </p>
+                      {cloudError && <p className="text-red-700 mt-1">{cloudError}</p>}
                     </div>
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <button
-                        type="button"
-                        onClick={handleExportBackup}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-slate-300 rounded-md bg-white hover:bg-slate-50 text-slate-800"
-                      >
-                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>Unduh Cadangan Data</span>
-                      </button>
-                      <label
-                        className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white rounded-md cursor-pointer ${
-                          restoringBackup ? 'opacity-50 pointer-events-none' : ''
-                        }`}
-                      >
-                        <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>{restoringBackup ? 'Memulihkan...' : 'Pulihkan dari JSON'}</span>
-                        <input
-                          type="file"
-                          accept=".json,application/json"
-                          aria-label="Pulihkan dari Cadangan JSON"
-                          disabled={restoringBackup}
-                          onChange={handleImportBackup}
-                          className="sr-only"
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => setShowOptionalCloud((prev) => !prev)}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-200 rounded-md text-slate-600 hover:bg-slate-50"
-                      >
-                        <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>{showOptionalCloud ? 'Tutup Cloud Opsional' : 'Sinkron Cloud (Opsional)'}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {showOptionalCloud && (
-                    <div className="pt-4 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                      <div className="text-xs text-slate-600">
-                        <div className="font-semibold text-slate-900">
-                          Sinkronisasi Lintas Perangkat (Firebase Firestore — Opsional)
-                        </div>
-                        <p className="mt-0.5">
-                          {firebaseUser
-                            ? `Terhubung sebagai ${firebaseUser.email}${cloudLastSyncAt ? ` · sinkron terakhir ${cloudLastSyncAt}` : ''}.`
-                            : 'Data sudah tersimpan otomatis di web. Hubungkan akun Google hanya jika ingin mencadangkan salinan ke Firebase Firestore pribadi Anda.'}
-                        </p>
-                        {cloudError && <p className="text-red-700 mt-1">{cloudError}</p>}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        {!firebaseUser ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!firebaseUser ? (
+                        <button
+                          type="button"
+                          disabled={!firebaseReady || cloudSyncing}
+                          onClick={async () => {
+                            setCloudError(null);
+                            try {
+                              await signInWithGoogleForFirebase();
+                            } catch (err) {
+                              setCloudError(
+                                err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.',
+                              );
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white hover:opacity-90 disabled:opacity-50"
+                        >
+                          <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Hubungkan Firebase Firestore</span>
+                        </button>
+                      ) : (
+                        <>
                           <button
                             type="button"
-                            disabled={!firebaseReady || cloudSyncing}
-                            onClick={async () => {
-                              setCloudError(null);
-                              try {
-                                await signInWithGoogleForFirebase();
-                              } catch (err) {
-                                setCloudError(
-                                  err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.',
-                                );
-                              }
-                            }}
+                            disabled={cloudSyncing}
+                            onClick={() => void handleManualCloudPush()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white hover:opacity-90 disabled:opacity-50"
+                          >
+                            <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>{cloudSyncing ? 'Menyimpan...' : 'Simpan ke Firestore'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={cloudSyncing}
+                            onClick={() => void handleManualCloudRestore(false)}
                             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50"
                           >
-                            <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
-                            <span>Hubungkan Google (Opsional)</span>
+                            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Muat dari Firestore</span>
                           </button>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              disabled={cloudSyncing}
-                              onClick={() => void handleManualCloudPush()}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white hover:opacity-90 disabled:opacity-50"
-                            >
-                              <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                              <span>{cloudSyncing ? 'Menyimpan...' : 'Simpan ke Firestore'}</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={cloudSyncing}
-                              onClick={() => void handleManualCloudRestore(false)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50"
-                            >
-                              <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                              <span>Muat dari Firestore</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={cloudSyncing}
-                              onClick={() => void signOutFromFirebase()}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50"
-                            >
-                              <span>Putuskan</span>
-                            </button>
-                          </>
-                        )}
-                      </div>
+                          <button
+                            type="button"
+                            disabled={cloudSyncing}
+                            onClick={() => void signOutFromFirebase()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50"
+                          >
+                            <span>Putuskan</span>
+                          </button>
+                        </>
+                      )}
                     </div>
-                  )}
+                  </div>
                 </section>
               </div>
             );
@@ -3150,6 +3011,32 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
 
           {activeTab === 'master' && (
             <div className="space-y-6">
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-700">
+                <div className="space-y-1">
+                  <div className="font-semibold text-slate-900">
+                    Akun Aktif di Server Ini: {data.teachers.length} Guru · {data.students.length} Siswa/Mahasiswa · {data.classes.length} Kelas
+                  </div>
+                  <p>
+                    Guru &amp; Siswa dapat masuk bersamaan dari perangkat masing-masing menggunakan{' '}
+                    <span className="font-semibold">Kode (NIP / NISN)</span> atau{' '}
+                    <span className="font-semibold">Nama Lengkap</span> + Kata Sandi (minimal 6 karakter).
+                  </p>
+                </div>
+                {data.classes.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const el = document.getElementById('m-new-class');
+                      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                      el?.focus();
+                    }}
+                    className="px-3 py-1.5 bg-[var(--brand-primary,#0F2A4A)] text-white rounded-md font-semibold shrink-0"
+                  >
+                    1. Buat Kelas Dulu
+                  </button>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 {/* Add Teacher */}
                 <section className="bg-white border border-slate-200 rounded-lg p-6">
@@ -3163,7 +3050,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                     <div className="grid grid-cols-2 gap-3">
                       <div>
                         <label htmlFor="m-nip" className="block text-xs font-semibold text-slate-700 mb-1">
-                          NIP / ID Guru (Unik)
+                          NIP / Kode Guru (Unik)
                         </label>
                         <input
                           id="m-nip"
@@ -3235,13 +3122,31 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                 {/* Add Student */}
                 <section className="bg-white border border-slate-200 rounded-lg p-6">
                   <h2 className="font-display font-semibold text-base text-slate-900 mb-4">
-                    Tambah Siswa &amp; Relasi Orang Tua
+                    Tambah Siswa / Mahasiswa &amp; Relasi Orang Tua
                   </h2>
+                  {data.classes.length === 0 && (
+                    <div className="mb-3 p-3 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        Buat minimal 1 kelas terlebih dahulu di panel <strong>Tambah Kelas</strong> di bawah agar tombol Simpan Siswa aktif.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const el = document.getElementById('m-new-class');
+                          el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                          el?.focus();
+                        }}
+                        className="px-2.5 py-1 bg-amber-900 text-white rounded font-semibold shrink-0"
+                      >
+                        Ke Tambah Kelas
+                      </button>
+                    </div>
+                  )}
                   <form onSubmit={handleAddStudent} className="space-y-3">
                     <div className="grid grid-cols-2 gap-3">
                       <div>
                         <label htmlFor="m-nis" className="block text-xs font-semibold text-slate-700 mb-1">
-                          NIS / NISN (Unik)
+                          NIS / NISN / Kode (Unik)
                         </label>
                         <input
                           id="m-nis"
@@ -3363,6 +3268,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                   </h2>
                   <form onSubmit={handleAddClass} className="flex flex-wrap gap-2 mb-5 pb-5 border-b border-slate-200">
                     <input
+                      id="m-new-class"
                       type="text"
                       placeholder="Nama Kelas (mis. XII RPL 1)"
                       aria-label="Nama Kelas Baru"
@@ -3678,6 +3584,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                       </select>
                       <div className="w-44">
                         <PasswordInput
+                          id="m-reset-password-input"
                           minLength={6}
                           placeholder="Sandi baru (min 6)"
                           aria-label="Kata sandi baru pengguna"
@@ -3957,6 +3864,19 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                                       <button
                                         type="button"
                                         onClick={() => {
+                                          setResetUserId(t.userId);
+                                          const el = document.getElementById('m-reset-password-input');
+                                          el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                                          el?.focus();
+                                        }}
+                                        className="px-2.5 py-1 border border-slate-300 rounded text-xs hover:bg-slate-100 inline-flex items-center gap-1"
+                                      >
+                                        <KeyRound className="w-3 h-3" aria-hidden="true" />
+                                        <span>Sandi</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
                                           setEditingTeacherId(t.id);
                                           setEditTeacherNip(t.nip);
                                           setEditTeacherName(t.name);
@@ -4195,6 +4115,19 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                                       <button
                                         type="button"
                                         onClick={() => {
+                                          setResetUserId(st.userId);
+                                          const el = document.getElementById('m-reset-password-input');
+                                          el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                                          el?.focus();
+                                        }}
+                                        className="px-2.5 py-1 border border-slate-300 rounded text-xs hover:bg-slate-100 inline-flex items-center gap-1"
+                                      >
+                                        <KeyRound className="w-3 h-3" aria-hidden="true" />
+                                        <span>Sandi</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
                                           setEditingStudentNis(st.nis);
                                           setEditStudentName(st.name);
                                           setEditStudentClassId(st.classId);
@@ -4229,57 +4162,20 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                   </div>
                 )}
               </section>
-              {/* Backup & Restore School Data */}
-              <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
-                {data.persistenceMode === 'tmp-ephemeral' && (
+              {(data.persistenceMode === 'tmp-ephemeral' || data.persistenceMode === 'local-file') && (
+                <section className="bg-white border border-slate-200 rounded-lg p-5">
                   <div className="p-3.5 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1">
                     <div className="font-semibold">
-                      Penyimpanan Cloud Permanen Belum Terpasang di Server Vercel
+                      {data.persistenceMode === 'tmp-ephemeral'
+                        ? 'Penyimpanan Cloud Bersama Belum Terpasang di Server'
+                        : 'Mode Database Server per Alamat Web (Dev vs Shared URL Terpisah)'}
                     </div>
                     <p>
-                      Saat ini server berjalan di mode sementara (<span className="font-mono">/tmp</span>). Untuk menyimpan seluruh data guru, siswa, dan presensi secara permanen saat diakses di mana saja, tambahkan variabel{' '}
-                      <span className="font-mono font-semibold">POSTGRES_URL</span> atau <span className="font-mono font-semibold">DATABASE_URL</span> (Neon/Supabase/Vercel Postgres) atau{' '}
-                      <span className="font-mono font-semibold">KV_REST_API_URL</span> di Environment Variables Vercel.
+                      Seluruh data guru, kelas, siswa, jadwal, dan nilai tersimpan langsung di database server web ini (tanpa cadangan di perangkat). Jika guru &amp; siswa membuka alamat web yang berbeda (<span className="font-mono">ais-dev</span> vs <span className="font-mono">ais-pre</span>), pastikan keduanya membuka alamat web yang sama atau sambungkan database bersama (<span className="font-mono font-semibold">POSTGRES_URL</span> / <span className="font-mono font-semibold">KV_REST_API_URL</span> / Firebase Firestore di menu <strong>Database Langsung</strong>).
                     </p>
                   </div>
-                )}
-                <div className="flex flex-wrap items-center justify-between gap-4">
-                  <div>
-                    <h2 className="font-display font-semibold text-base text-slate-900">
-                      Cadangan &amp; Pemulihan Data Sekolah (Ekspor / Impor JSON)
-                    </h2>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Simpan salinan seluruh akun, kelas, jadwal, presensi, perizinan, dan tugas agar data mudah dipulihkan kapan saja.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <button
-                      type="button"
-                      onClick={handleExportBackup}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-slate-300 rounded-md bg-white hover:bg-slate-50 text-slate-800"
-                    >
-                      <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Unduh Cadangan Data</span>
-                    </button>
-                    <label
-                      className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white rounded-md cursor-pointer ${
-                        restoringBackup ? 'opacity-50 pointer-events-none' : ''
-                      }`}
-                    >
-                      <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>{restoringBackup ? 'Memulihkan...' : 'Pulihkan dari Cadangan'}</span>
-                      <input
-                        type="file"
-                        accept=".json,application/json"
-                        aria-label="Pulihkan dari Cadangan JSON"
-                        disabled={restoringBackup}
-                        onChange={handleImportBackup}
-                        className="sr-only"
-                      />
-                    </label>
-                  </div>
-                </div>
-              </section>
+                </section>
+              )}
             </div>
           )}
 

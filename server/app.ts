@@ -278,16 +278,25 @@ export function createApiApp(): express.Express {
     });
   });
 
-  // Unified Login (NISN / NIP / Username + Password) with brute-force rate limiting
+  // Unified Login (NISN / NIP / Username / Full Name + Password) with brute-force rate limiting
   app.post('/api/auth/login', (req, res) => {
     const { identifier, password } = req.body as { identifier?: string; password?: string };
-    if (typeof identifier !== 'string' || typeof password !== 'string' || !identifier.trim() || !password) {
-      res.status(400).json({ error: 'NISN / ID Pengguna dan kata sandi wajib diisi.' });
+    if (
+      typeof identifier !== 'string' ||
+      typeof password !== 'string' ||
+      !identifier.trim() ||
+      !password ||
+      identifier.length > 200 ||
+      password.length > 200
+    ) {
+      res.status(400).json({ error: 'NISN / NIP / Nama / ID Pengguna dan kata sandi wajib diisi.' });
       return;
     }
 
-    const cleanId = identifier.trim();
-    const rateKey = `${req.ip || 'unknown'}:${cleanId.toLowerCase()}`;
+    const cleanId = identifier.trim().replace(/\s+/g, ' ');
+    const lowerId = cleanId.toLowerCase();
+    const compactLowerId = cleanId.replace(/\s+/g, '').toLowerCase();
+    const rateKey = `${req.ip || 'unknown'}:${lowerId}`;
     const limitStatus = loginRateLimiter.isBlocked(rateKey);
     if (limitStatus.blocked) {
       res.setHeader('Retry-After', String(limitStatus.retryAfterSeconds));
@@ -298,29 +307,68 @@ export function createApiApp(): express.Express {
     }
 
     const db = getDb();
-    const user = db.users.find(
-      (u) => u.active && (u.nisnOrNip === cleanId || u.username.toLowerCase() === cleanId.toLowerCase()),
-    );
+    const idCandidates = db.users.filter((u) => {
+      if (!u.active) return false;
+      const nipTrimmed = u.nisnOrNip.trim().toLowerCase();
+      const userTrimmed = u.username.trim().toLowerCase();
+      const nipCompact = u.nisnOrNip.replace(/\s+/g, '').toLowerCase();
+      const userCompact = u.username.replace(/\s+/g, '').toLowerCase();
+      return (
+        nipTrimmed === lowerId ||
+        userTrimmed === lowerId ||
+        (compactLowerId.length > 0 && (nipCompact === compactLowerId || userCompact === compactLowerId))
+      );
+    });
 
-    if (!user) {
+    const nameCandidates =
+      idCandidates.length > 0
+        ? []
+        : db.users.filter(
+            (u) => u.active && u.name.trim().replace(/\s+/g, ' ').toLowerCase() === lowerId,
+          );
+
+    const candidates = idCandidates.length > 0 ? idCandidates : nameCandidates;
+
+    if (candidates.length === 0) {
       loginRateLimiter.recordFailure(rateKey);
       res.status(401).json({ error: 'ID Pengguna atau kata sandi salah.' });
       return;
     }
 
-    let authenticated = false;
-    if (user.role === 'admin') {
-      const envPasscode = (process.env.ADMIN_PASSCODE ?? '').trim();
-      if (envPasscode.length > 0) {
-        authenticated = verifyConstantTimeSecret(password, envPasscode);
-      } else if (user.passwordHash) {
-        authenticated = verifyPassword(password, user.passwordHash);
-      }
-    } else {
-      authenticated = verifyPassword(password, user.passwordHash);
-    }
+    const trimmedPassword = password.trim();
+    const envPasscode = (process.env.ADMIN_PASSCODE ?? '').trim();
 
-    if (!authenticated) {
+    const matchesCandidate = (candidate: (typeof candidates)[number]): boolean => {
+      if (candidate.role === 'admin') {
+        if (envPasscode.length > 0) {
+          return (
+            verifyConstantTimeSecret(password, envPasscode) ||
+            (trimmedPassword.length > 0 &&
+              trimmedPassword !== password &&
+              verifyConstantTimeSecret(trimmedPassword, envPasscode))
+          );
+        }
+        if (candidate.passwordHash) {
+          return (
+            verifyPassword(password, candidate.passwordHash) ||
+            (trimmedPassword.length > 0 &&
+              trimmedPassword !== password &&
+              verifyPassword(trimmedPassword, candidate.passwordHash))
+          );
+        }
+        return false;
+      }
+      return (
+        verifyPassword(password, candidate.passwordHash) ||
+        (trimmedPassword.length > 0 &&
+          trimmedPassword !== password &&
+          verifyPassword(trimmedPassword, candidate.passwordHash))
+      );
+    };
+
+    const user = candidates.find(matchesCandidate);
+
+    if (!user) {
       loginRateLimiter.recordFailure(rateKey);
       res.status(401).json({ error: 'ID Pengguna atau kata sandi salah.' });
       return;
@@ -401,19 +449,19 @@ export function createApiApp(): express.Express {
       note?: string;
     };
 
-    const rateKey = `forgot:${req.ip || 'unknown'}`;
+    const cleanId = sanitizePlainText(identifier, 64);
+    if (cleanId.length < 2) {
+      res.status(400).json({ error: 'Masukkan NISN, NIP, atau ID Pengguna yang valid.' });
+      return;
+    }
+
+    const rateKey = `forgot:${req.ip || 'unknown'}:${cleanId.toLowerCase()}`;
     const limitStatus = forgotPasswordRateLimiter.isBlocked(rateKey);
     if (limitStatus.blocked) {
       res.setHeader('Retry-After', String(limitStatus.retryAfterSeconds));
       res.status(429).json({
         error: `Terlalu banyak permintaan reset sandi. Coba lagi dalam ${Math.ceil(limitStatus.retryAfterSeconds / 60)} menit.`,
       });
-      return;
-    }
-
-    const cleanId = sanitizePlainText(identifier, 64);
-    if (cleanId.length < 2) {
-      res.status(400).json({ error: 'Masukkan NISN, NIP, atau ID Pengguna yang valid.' });
       return;
     }
 
@@ -2081,7 +2129,9 @@ export function createApiApp(): express.Express {
       parentPhone?: string;
     };
 
-    if (!nis || !nis.trim() || !name || !name.trim() || !classId) {
+    const cleanNis = sanitizePlainText(nis, 40);
+    const cleanStuName = sanitizePlainText(name, 120);
+    if (!cleanNis || !cleanStuName || !classId) {
       res.status(400).json({ error: 'NISN, nama lengkap siswa, dan kelas wajib diisi.' });
       return;
     }
@@ -2090,7 +2140,6 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const cleanNis = nis.trim();
     const db = getDb();
 
     if (
@@ -2108,13 +2157,15 @@ export function createApiApp(): express.Express {
     }
 
     let parentId: string | undefined;
-    const hasParentInput = Boolean(parentName?.trim() || parentUsername?.trim());
+    const cleanParentName = sanitizePlainText(parentName, 120);
+    const cleanParentUsername = sanitizePlainText(parentUsername, 64).toLowerCase();
+    const hasParentInput = Boolean(cleanParentName || cleanParentUsername);
     if (hasParentInput) {
-      if (!parentName?.trim() || !parentUsername?.trim()) {
+      if (!cleanParentName || !cleanParentUsername) {
         res.status(400).json({ error: 'Nama orang tua dan ID login orang tua wajib diisi lengkap.' });
         return;
       }
-      const cleanParentUser = parentUsername.trim().toLowerCase();
+      const cleanParentUser = cleanParentUsername;
       const existingParentUser = db.users.find((u) => u.username.toLowerCase() === cleanParentUser);
       if (existingParentUser) {
         if (existingParentUser.role !== 'orang_tua') {
@@ -2138,9 +2189,9 @@ export function createApiApp(): express.Express {
           id: pUserId,
           username: cleanParentUser,
           nisnOrNip: cleanParentUser,
-          name: parentName.trim(),
+          name: cleanParentName,
           role: 'orang_tua',
-          subRole: `Orang Tua / Wali ${name.trim()}`,
+          subRole: `Orang Tua / Wali ${cleanStuName}`,
           passwordHash: hashPassword(parentPassword.trim()),
           active: true,
           createdAt: nowIsoParent,
@@ -2160,7 +2211,7 @@ export function createApiApp(): express.Express {
       id: userId,
       username: cleanNis,
       nisnOrNip: cleanNis,
-      name: name.trim(),
+      name: cleanStuName,
       role: 'siswa',
       passwordHash: hashPassword(password.trim()),
       active: true,

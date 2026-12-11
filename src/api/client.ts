@@ -1,4 +1,5 @@
 const LEGACY_TOKEN_STORAGE_KEY = 'siakad_auth_token';
+const LEGACY_ADMIN_SNAPSHOT_KEY = 'siakad_admin_auto_snapshot_v1';
 const TAB_STORAGE_PREFIX = 'siakad_active_tab_';
 const PRETEST_DRAFT_PREFIX = 'siakad_pretest_draft_';
 
@@ -6,11 +7,22 @@ const PRETEST_DRAFT_PREFIX = 'siakad_pretest_draft_';
 // Refresh persistence relies on HttpOnly cookie + GET /api/auth/session.
 let authToken: string | null = null;
 
+export function clearLegacyAdminDeviceSnapshots(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(LEGACY_ADMIN_SNAPSHOT_KEY);
+    window.sessionStorage.removeItem(LEGACY_ADMIN_SNAPSHOT_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 function clearLegacyStoredTokens(): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
     window.sessionStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
+    clearLegacyAdminDeviceSnapshots();
   } catch {
     // Ignore storage access errors
   }
@@ -102,43 +114,6 @@ export function clearDraft(key: string): void {
     window.localStorage.removeItem(`${GENERIC_DRAFT_PREFIX}${key}`);
   } catch {
     // Ignore storage errors
-  }
-}
-
-const ADMIN_AUTO_SNAPSHOT_KEY = 'siakad_admin_auto_snapshot_v1';
-
-export interface AdminBrowserSnapshot<T = unknown> {
-  savedAt: string;
-  payload: T;
-}
-
-export function readAdminBrowserSnapshot<T = unknown>(): AdminBrowserSnapshot<T> | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.localStorage.getItem(ADMIN_AUTO_SNAPSHOT_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<AdminBrowserSnapshot<T>>;
-    if (!parsed || typeof parsed.savedAt !== 'string' || !parsed.payload) {
-      return null;
-    }
-    return {
-      savedAt: parsed.savedAt,
-      payload: parsed.payload,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function writeAdminBrowserSnapshot<T = unknown>(payload: T): string | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const savedAt = new Date().toISOString();
-    const record: AdminBrowserSnapshot<T> = { savedAt, payload };
-    window.localStorage.setItem(ADMIN_AUTO_SNAPSHOT_KEY, JSON.stringify(record));
-    return savedAt;
-  } catch {
-    return null;
   }
 }
 
@@ -387,29 +362,6 @@ export async function downloadAuthenticatedUpload(storedPath: string, displayNam
   const link = document.createElement('a');
   link.href = url;
   link.download = displayName || storedPath;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
-}
-
-export async function downloadAdminBackup(): Promise<void> {
-  const headers = new Headers();
-  if (authToken) {
-    headers.set('Authorization', `Bearer ${authToken}`);
-  }
-  const res = await fetch('/api/admin/backup', {
-    credentials: 'include',
-    headers,
-  });
-  if (!res.ok) {
-    throw new Error('Gagal mengunduh cadangan data sekolah.');
-  }
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `siakad-backup-${new Date().toISOString().slice(0, 10)}.json`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);

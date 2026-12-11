@@ -650,3 +650,131 @@ test('Security hardening: RBAC, private leave attachments, parent notifications,
     else process.env.SIAKAD_DATA_DIR = prevDataDir;
   }
 });
+
+test('Multiple created teachers and students can log in concurrently by code, spaced code, or full name', async () => {
+  const prevDataDir = process.env.SIAKAD_DATA_DIR;
+  const prevUrl = process.env.KV_REST_API_URL;
+  const prevToken = process.env.KV_REST_API_TOKEN;
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'siakad-multi-login-'));
+
+  delete process.env.KV_REST_API_URL;
+  delete process.env.KV_REST_API_TOKEN;
+  process.env.SIAKAD_DATA_DIR = tempDir;
+  resetStoreCacheForTests();
+
+  const app = createApiApp();
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const admRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'ADmin28', password: '281099' }),
+    });
+    const { token: adminToken } = (await admRes.json()) as { token: string };
+    const adminHdr = { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` };
+
+    const clsRes = await fetch(`${baseUrl}/api/admin/classes`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({ name: 'XII RPL 2' }),
+    });
+    const { classroom } = (await clsRes.json()) as { classroom: { id: string } };
+
+    // Create 2 teachers (including spaced NIP & mixed case code)
+    await fetch(`${baseUrl}/api/admin/teachers`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({ nip: '19880412 201503 1 001', name: 'Dewi Sartika, S.Pd.', password: 'guru1pass' }),
+    });
+    await fetch(`${baseUrl}/api/admin/teachers`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({ nip: 'GR-2026', name: 'Ahmad Fauzi', password: 'guru2pass' }),
+    });
+
+    // Create 2 students with identical name to verify name+password disambiguation
+    await fetch(`${baseUrl}/api/admin/students`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({ nis: 'MHS-001', name: 'Siti Aminah', classId: classroom.id, password: 'siswa1pass' }),
+    });
+    await fetch(`${baseUrl}/api/admin/students`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({ nis: 'MHS-002', name: 'Siti Aminah', classId: classroom.id, password: 'siswa2pass' }),
+    });
+
+    // Teacher 1 logs in without spaces in NIP and with trailing whitespace on password
+    const t1Login = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: '198804122015031001', password: 'guru1pass ' }),
+    });
+    assert.equal(t1Login.status, 200);
+    const t1Data = (await t1Login.json()) as { token: string; user: { name: string; role: string } };
+    assert.equal(t1Data.user.role, 'guru');
+    assert.equal(t1Data.user.name, 'Dewi Sartika, S.Pd.');
+
+    // Teacher 2 logs in by full name (case-insensitive)
+    const t2Login = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'ahmad fauzi', password: 'guru2pass' }),
+    });
+    assert.equal(t2Login.status, 200);
+    const t2Data = (await t2Login.json()) as { token: string; user: { username: string; role: string } };
+    assert.equal(t2Data.user.username, 'GR-2026');
+
+    // Both students log in concurrently — Student 1 by lowercase code, Student 2 by full name + password
+    const s1Login = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'mhs-001', password: 'siswa1pass' }),
+    });
+    assert.equal(s1Login.status, 200);
+    const s1Data = (await s1Login.json()) as { token: string; user: { username: string } };
+    assert.equal(s1Data.user.username, 'MHS-001');
+
+    const s2Login = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'siti aminah', password: 'siswa2pass' }),
+    });
+    assert.equal(s2Login.status, 200);
+    const s2Data = (await s2Login.json()) as { token: string; user: { username: string } };
+    assert.equal(s2Data.user.username, 'MHS-002');
+
+    // Wrong password still rejected
+    const badLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'Siti Aminah', password: 'wrongpassword' }),
+    });
+    assert.equal(badLogin.status, 401);
+
+    // Concurrent dashboard access works simultaneously for all 4 sessions
+    const [t1Dash, t2Dash, s1Dash, s2Dash] = await Promise.all([
+      fetch(`${baseUrl}/api/teacher/dashboard`, { headers: { Authorization: `Bearer ${t1Data.token}` } }),
+      fetch(`${baseUrl}/api/teacher/dashboard`, { headers: { Authorization: `Bearer ${t2Data.token}` } }),
+      fetch(`${baseUrl}/api/student/dashboard`, { headers: { Authorization: `Bearer ${s1Data.token}` } }),
+      fetch(`${baseUrl}/api/student/dashboard`, { headers: { Authorization: `Bearer ${s2Data.token}` } }),
+    ]);
+    assert.equal(t1Dash.status, 200);
+    assert.equal(t2Dash.status, 200);
+    assert.equal(s1Dash.status, 200);
+    assert.equal(s2Dash.status, 200);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    resetStoreCacheForTests();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+    if (prevUrl !== undefined) process.env.KV_REST_API_URL = prevUrl;
+    if (prevToken !== undefined) process.env.KV_REST_API_TOKEN = prevToken;
+    if (prevDataDir === undefined) delete process.env.SIAKAD_DATA_DIR;
+    else process.env.SIAKAD_DATA_DIR = prevDataDir;
+  }
+});
+
