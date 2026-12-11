@@ -62,6 +62,7 @@ import type {
   PortalBranding,
   PretestQuestion,
   QrAttendanceSession,
+  ScheduleItem,
   SchoolDatabase,
   StudentRecord,
   TaskSubmission,
@@ -1833,6 +1834,7 @@ export function createApiApp(): express.Express {
         name: u?.name ?? s.nis,
         className: cls?.name ?? '-',
         parentName: parentUser?.name ?? '-',
+        parentUsername: parentUser?.username ?? '',
       };
     });
 
@@ -2719,6 +2721,373 @@ export function createApiApp(): express.Express {
         teachers: restored.teachers.length,
         students: restored.students.length,
         attendances: restored.attendances.length,
+      },
+    });
+  }));
+
+  // Admin: hydrate/restore normalized admin records from Firebase Firestore
+  app.post('/api/admin/sync-firestore', requireAuth('admin'), asyncHandler(async (req, res) => {
+    const body = req.body as {
+      settings?: Partial<SchoolDatabase['settings']>;
+      classes?: Array<{ id?: string; name?: string; homeroomTeacherId?: string }>;
+      teachers?: Array<{
+        id?: string;
+        userId?: string;
+        nip?: string;
+        name?: string;
+        subRole?: string;
+        isHomeroom?: boolean;
+        isPicketOrBk?: boolean;
+      }>;
+      students?: Array<{
+        nis?: string;
+        userId?: string;
+        classId?: string;
+        name?: string;
+        parentName?: string;
+        parentUsername?: string;
+      }>;
+      schedules?: Array<{
+        id?: string;
+        classId?: string;
+        teacherId?: string;
+        subject?: string;
+        dayOfWeek?: string;
+        timeSlot?: string;
+        room?: string;
+      }>;
+      announcements?: Array<{
+        id?: string;
+        title?: string;
+        content?: string;
+        category?: AnnouncementCategory;
+        classId?: string;
+        authorName?: string;
+        createdAt?: string;
+      }>;
+      tasks?: Array<{
+        id?: string;
+        type?: string;
+        title?: string;
+        subject?: string;
+        classId?: string;
+        description?: string;
+        deadline?: string;
+        durationMinutes?: number;
+        createdByName?: string;
+        createdByRole?: UserRole;
+        questions?: PretestQuestion[];
+      }>;
+      attendances?: Array<{
+        id?: string;
+        nis?: string;
+        scheduleId?: string;
+        date?: string;
+        status?: AttendanceStatus;
+        recordedBy?: string;
+        recordedAt?: string;
+        note?: string;
+        verificationMethod?: 'qr' | 'sandi' | 'guru' | 'admin';
+        editedByAdmin?: boolean;
+      }>;
+    };
+
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+
+    if (body.settings && typeof body.settings === 'object') {
+      const s = body.settings;
+      if (s.schoolName) db.settings.schoolName = sanitizePlainText(s.schoolName, 160);
+      if (s.academicTerm) db.settings.academicTerm = sanitizePlainText(s.academicTerm, 100);
+      if (s.portalTitle) db.settings.portalTitle = sanitizePlainText(s.portalTitle, 120);
+      if (s.heroHeadline) db.settings.heroHeadline = sanitizePlainText(s.heroHeadline, 200);
+      if (typeof s.heroDescription === 'string') {
+        db.settings.heroDescription = sanitizePlainText(s.heroDescription, 600);
+      }
+      if (typeof s.heroBackgroundUrl === 'string' && !s.heroBackgroundUrl.startsWith('data:')) {
+        db.settings.heroBackgroundUrl = s.heroBackgroundUrl.slice(0, 500);
+      }
+      if (typeof s.logoUrl === 'string' && !s.logoUrl.startsWith('data:')) {
+        db.settings.logoUrl = s.logoUrl.slice(0, 500);
+      }
+      if (s.pageBackgroundColor && isHexColor(s.pageBackgroundColor)) {
+        db.settings.pageBackgroundColor = s.pageBackgroundColor;
+      }
+      if (s.primaryColor && isHexColor(s.primaryColor)) {
+        db.settings.primaryColor = s.primaryColor;
+      }
+      if (s.sidebarColor && isHexColor(s.sidebarColor)) {
+        db.settings.sidebarColor = s.sidebarColor;
+      }
+      if (
+        typeof s.latitude === 'number' &&
+        typeof s.longitude === 'number' &&
+        isValidCoordinate(s.latitude, s.longitude)
+      ) {
+        db.settings.latitude = s.latitude;
+        db.settings.longitude = s.longitude;
+      }
+      if (typeof s.radiusMeters === 'number' && Number.isFinite(s.radiusMeters)) {
+        db.settings.radiusMeters = Math.max(20, Math.min(50000, Math.round(s.radiusMeters)));
+      }
+      if (typeof s.strictGeofence === 'boolean') {
+        db.settings.strictGeofence = s.strictGeofence;
+      }
+      db.settings.updatedAt = nowIso;
+      db.settings.updatedBy = req.authUser?.username ?? 'Admin Firestore Sync';
+    }
+
+    if (Array.isArray(body.classes)) {
+      for (const cls of body.classes) {
+        const id = sanitizePlainText(cls.id, 128);
+        const name = sanitizePlainText(cls.name, 100);
+        if (!id || !name) continue;
+        const homeroomTeacherId = sanitizePlainText(cls.homeroomTeacherId ?? '', 128);
+        const existing = db.classes.find((c) => c.id === id);
+        if (existing) {
+          existing.name = name;
+          existing.homeroomTeacherId = homeroomTeacherId;
+        } else {
+          db.classes.push({ id, name, homeroomTeacherId });
+        }
+      }
+    }
+
+    if (Array.isArray(body.teachers)) {
+      for (const t of body.teachers) {
+        const id = sanitizePlainText(t.id, 128);
+        const nip = sanitizePlainText(t.nip, 64);
+        const name = sanitizePlainText(t.name, 140);
+        if (!id || !nip || !name) continue;
+        const userId = sanitizePlainText(t.userId || makeId('u'), 128);
+        const subRole = sanitizePlainText(t.subRole ?? 'Guru Mapel', 160);
+        let usr = db.users.find((u) => u.id === userId || u.username === nip);
+        if (!usr) {
+          const passwordHash = await hashPassword(nip.length >= 6 ? nip : `${nip}123456`);
+          usr = {
+            id: userId,
+            username: nip,
+            nisnOrNip: nip,
+            name,
+            role: 'guru',
+            subRole,
+            passwordHash,
+            active: true,
+            createdAt: nowIso,
+          };
+          db.users.push(usr);
+        } else {
+          usr.name = name;
+          usr.nisnOrNip = nip;
+          usr.username = nip;
+          usr.subRole = subRole;
+        }
+        const existing = db.teachers.find((row) => row.id === id);
+        if (existing) {
+          existing.userId = usr.id;
+          existing.nip = nip;
+          existing.isHomeroom = Boolean(t.isHomeroom);
+          existing.isPicketOrBk = Boolean(t.isPicketOrBk);
+        } else {
+          db.teachers.push({
+            id,
+            userId: usr.id,
+            nip,
+            isHomeroom: Boolean(t.isHomeroom),
+            isPicketOrBk: Boolean(t.isPicketOrBk),
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(body.students)) {
+      for (const st of body.students) {
+        const nis = sanitizePlainText(st.nis, 64);
+        const name = sanitizePlainText(st.name, 140);
+        const classId = sanitizePlainText(st.classId, 128);
+        if (!nis || !name || !classId) continue;
+        const userId = sanitizePlainText(st.userId || makeId('u'), 128);
+        let stuUser = db.users.find((u) => u.id === userId || u.username === nis);
+        if (!stuUser) {
+          const passwordHash = await hashPassword(nis.length >= 6 ? nis : `${nis}123456`);
+          stuUser = {
+            id: userId,
+            username: nis,
+            nisnOrNip: nis,
+            name,
+            role: 'siswa',
+            subRole: 'Siswa',
+            passwordHash,
+            active: true,
+            createdAt: nowIso,
+          };
+          db.users.push(stuUser);
+        } else {
+          stuUser.name = name;
+          stuUser.nisnOrNip = nis;
+          stuUser.username = nis;
+        }
+
+        let parentId: string | undefined;
+        const parentName = sanitizePlainText(st.parentName ?? '', 140);
+        const parentUsername = sanitizePlainText(st.parentUsername ?? `ortu.${nis}`, 80);
+        if (parentName && parentName !== '-') {
+          let parentUser = db.users.find((u) => u.role === 'orang_tua' && u.username === parentUsername);
+          if (!parentUser) {
+            const pHash = await hashPassword(nis.length >= 6 ? nis : `${nis}123456`);
+            parentUser = {
+              id: makeId('u'),
+              username: parentUsername,
+              nisnOrNip: parentUsername,
+              name: parentName,
+              role: 'orang_tua',
+              subRole: 'Orang Tua / Wali',
+              passwordHash: pHash,
+              active: true,
+              createdAt: nowIso,
+            };
+            db.users.push(parentUser);
+          } else {
+            parentUser.name = parentName;
+          }
+          let parentRec = db.parents.find((p) => p.userId === parentUser.id);
+          if (!parentRec) {
+            parentRec = {
+              id: makeId('p'),
+              userId: parentUser.id,
+              phone: '',
+              childNisList: [nis],
+            };
+            db.parents.push(parentRec);
+          } else if (!parentRec.childNisList.includes(nis)) {
+            parentRec.childNisList.push(nis);
+          }
+          parentId = parentRec.id;
+        }
+
+        const existing = db.students.find((row) => row.nis === nis || row.userId === stuUser.id);
+        if (existing) {
+          existing.userId = stuUser.id;
+          existing.nis = nis;
+          existing.classId = classId;
+          if (parentId) existing.parentId = parentId;
+        } else {
+          db.students.push({
+            nis,
+            userId: stuUser.id,
+            classId,
+            parentId,
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(body.schedules)) {
+      for (const sc of body.schedules) {
+        const id = sanitizePlainText(sc.id, 128);
+        const classId = sanitizePlainText(sc.classId, 128);
+        const teacherId = sanitizePlainText(sc.teacherId, 128);
+        const subject = sanitizePlainText(sc.subject, 120);
+        if (!id || !classId || !teacherId || !subject) continue;
+        const item: ScheduleItem = {
+          id,
+          classId,
+          teacherId,
+          subject,
+          dayOfWeek: sanitizePlainText(sc.dayOfWeek ?? 'Senin', 32) || 'Senin',
+          timeSlot: sanitizePlainText(sc.timeSlot ?? '07:30 - 09:00', 60) || '07:30 - 09:00',
+          room: sanitizePlainText(sc.room ?? 'Ruang Kelas', 100) || 'Ruang Kelas',
+        };
+        const idx = db.schedules.findIndex((row) => row.id === id);
+        if (idx >= 0) db.schedules[idx] = item;
+        else db.schedules.push(item);
+      }
+    }
+
+    if (Array.isArray(body.announcements)) {
+      for (const ann of body.announcements) {
+        const id = sanitizePlainText(ann.id, 128);
+        const title = sanitizePlainText(ann.title, 180);
+        const content = sanitizePlainText(ann.content, 2000);
+        if (!id || !title || !content) continue;
+        const item: AnnouncementItem = {
+          id,
+          title,
+          content,
+          category: ann.category ?? 'Umum',
+          classId: sanitizePlainText(ann.classId ?? 'ALL', 128) || 'ALL',
+          authorUserId: req.authUser?.userId ?? 'u-admin',
+          authorName: sanitizePlainText(ann.authorName ?? 'Admin', 140) || 'Admin',
+          createdAt: ann.createdAt ?? nowIso,
+        };
+        const idx = db.announcements.findIndex((row) => row.id === id);
+        if (idx >= 0) db.announcements[idx] = item;
+        else db.announcements.push(item);
+      }
+    }
+
+    if (Array.isArray(body.tasks)) {
+      for (const tk of body.tasks) {
+        const id = sanitizePlainText(tk.id, 128);
+        const title = sanitizePlainText(tk.title, 180);
+        const subject = sanitizePlainText(tk.subject, 120);
+        if (!id || !title || !subject) continue;
+        const item: LearningTask = {
+          id,
+          type: tk.type === 'pretest' ? 'pretest' : 'tugas',
+          title,
+          subject,
+          classId: sanitizePlainText(tk.classId ?? 'ALL', 128) || 'ALL',
+          description: sanitizePlainText(tk.description ?? '', 2000),
+          deadline: sanitizePlainText(tk.deadline ?? nowIso.slice(0, 16), 64),
+          durationMinutes: typeof tk.durationMinutes === 'number' ? tk.durationMinutes : undefined,
+          createdByUserId: req.authUser?.userId ?? 'u-admin',
+          createdByName: sanitizePlainText(tk.createdByName ?? 'Admin', 140) || 'Admin',
+          createdByRole: tk.createdByRole ?? 'admin',
+          questions: Array.isArray(tk.questions) ? tk.questions.slice(0, 50) : undefined,
+          createdAt: nowIso,
+        };
+        const idx = db.tasks.findIndex((row) => row.id === id);
+        if (idx >= 0) db.tasks[idx] = item;
+        else db.tasks.push(item);
+      }
+    }
+
+    if (Array.isArray(body.attendances)) {
+      for (const att of body.attendances) {
+        const id = sanitizePlainText(att.id, 128);
+        const nis = sanitizePlainText(att.nis, 64);
+        const scheduleId = sanitizePlainText(att.scheduleId, 128);
+        const date = sanitizePlainText(att.date, 32);
+        if (!id || !nis || !scheduleId || !date) continue;
+        const idx = db.attendances.findIndex((row) => row.id === id);
+        const item = {
+          id,
+          nis,
+          scheduleId,
+          date,
+          status: att.status ?? 'Hadir',
+          recordedBy: sanitizePlainText(att.recordedBy ?? 'Admin', 140) || 'Admin',
+          recordedAt: sanitizePlainText(att.recordedAt ?? nowIso, 64) || nowIso,
+          note: att.note ? sanitizePlainText(att.note, 500) : undefined,
+          verificationMethod: att.verificationMethod ?? 'admin',
+          editedByAdmin: Boolean(att.editedByAdmin),
+        };
+        if (idx >= 0) db.attendances[idx] = item;
+        else db.attendances.push(item);
+      }
+    }
+
+    await saveDbAsync(db);
+    res.json({
+      ok: true,
+      counts: {
+        classes: db.classes.length,
+        teachers: db.teachers.length,
+        students: db.students.length,
+        schedules: db.schedules.length,
+        tasks: db.tasks.length,
+        attendances: db.attendances.length,
       },
     });
   }));

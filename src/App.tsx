@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import React, { Component, useCallback, useEffect, useState } from 'react';
 import { apiRequest, clearStoredTabs, setAuthToken } from './api/client.ts';
 import { AdminWorkspace } from './components/AdminWorkspace.tsx';
 import { BrandProvider, DEFAULT_BRANDING } from './components/BrandContext.tsx';
@@ -6,7 +6,55 @@ import { LoginPortal } from './components/LoginPortal.tsx';
 import { ParentWorkspace } from './components/ParentWorkspace.tsx';
 import { StudentWorkspace } from './components/StudentWorkspace.tsx';
 import { TeacherWorkspace } from './components/TeacherWorkspace.tsx';
+import { testFirestoreConnection } from './firebase/client.ts';
 import type { PortalBranding, PublicUser } from './shared/types.ts';
+
+class PortalErrorBoundary extends Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: unknown): { hasError: boolean; message: string } {
+    return {
+      hasError: true,
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-[#F4F6F9] flex items-center justify-center p-6">
+          <div className="max-w-lg w-full bg-white border border-red-200 rounded-lg p-6 shadow-xs space-y-3">
+            <h1 className="font-display font-bold text-base text-red-900">
+              Terjadi Gangguan Koneksi atau Tampilan Portal
+            </h1>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Aplikasi mengalami kesalahan saat memproses data. Silakan muat ulang halaman atau periksa izin akun Firebase Anda.
+            </p>
+            {this.state.message && (
+              <pre className="text-[11px] bg-slate-50 border border-slate-200 rounded p-2.5 overflow-x-auto text-slate-700">
+                {this.state.message}
+              </pre>
+            )}
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 text-xs font-semibold rounded-md bg-[#0F2A4A] text-white hover:opacity-90"
+            >
+              Muat Ulang Portal
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export default function App() {
   const [user, setUser] = useState<PublicUser | null>(null);
@@ -26,6 +74,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    void testFirestoreConnection();
     refreshBranding();
   }, [refreshBranding]);
 
@@ -111,24 +160,26 @@ export default function App() {
   }
 
   return (
-    <BrandProvider branding={branding} refreshBranding={refreshBranding}>
-      {gmpQuotaExceeded && (
-        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
-          <span>
-            Google Maps Platform quota reached. If you are the app owner, visit{' '}
-            <a
-              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline font-semibold text-amber-950 hover:text-amber-800"
-            >
-              maps developer site
-            </a>{' '}
-            for instructions to update your account.
-          </span>
-        </div>
-      )}
-      {content}
-    </BrandProvider>
+    <PortalErrorBoundary>
+      <BrandProvider branding={branding} refreshBranding={refreshBranding}>
+        {gmpQuotaExceeded && (
+          <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+            <span>
+              Google Maps Platform quota reached. If you are the app owner, visit{' '}
+              <a
+                href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline font-semibold text-amber-950 hover:text-amber-800"
+              >
+                maps developer site
+              </a>{' '}
+              for instructions to update your account.
+            </span>
+          </div>
+        )}
+        {content}
+      </BrandProvider>
+    </PortalErrorBoundary>
   );
 }

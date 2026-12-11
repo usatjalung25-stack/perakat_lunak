@@ -339,6 +339,23 @@ export function isHexColor(value: string): boolean {
   return /^#[0-9a-fA-F]{6}$/.test(value.trim());
 }
 
+const PLACEHOLDER_MAPS_KEY_PATTERNS = [
+  /^(my|your|placeholder|replace|example|sample|test|demo|change|insert|enter|put)[_-]/i,
+  /^(undefined|null|none|empty|false|true|api[_-]?key|google[_-]?maps[_-]?api[_-]?key)$/i,
+  /^<.*>$/,
+  /\$\{.*\}/,
+];
+
+export function isUsableMapsApiKey(rawKey: unknown): boolean {
+  if (typeof rawKey !== 'string') return false;
+  const trimmed = rawKey.trim();
+  if (trimmed.length < 20 || trimmed.length > 128) return false;
+  if (PLACEHOLDER_MAPS_KEY_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+    return false;
+  }
+  return /^[A-Za-z0-9_-]+$/.test(trimmed);
+}
+
 export function formatTimerSeconds(totalSeconds: number): string {
   const safe = Math.max(0, Math.floor(totalSeconds));
   const hours = Math.floor(safe / 3600);

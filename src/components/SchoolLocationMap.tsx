@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Component, useEffect, useRef, useState } from 'react';
 import {
   APILoadingStatus,
   APIProvider,
@@ -9,7 +9,8 @@ import {
   useMap,
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
-import { Crosshair, MapPin, Radio } from 'lucide-react';
+import { AlertTriangle, Crosshair, MapPin, Radio } from 'lucide-react';
+import { isHexColor, isUsableMapsApiKey } from '../shared/domain.ts';
 
 interface SchoolLocationMapProps {
   latitude: number;
@@ -18,6 +19,113 @@ interface SchoolLocationMapProps {
   schoolName: string;
   primaryColor?: string;
   onSelectCoordinates: (lat: number, lon: number) => void;
+}
+
+class MapsErrorBoundary extends Component<
+  {
+    children: React.ReactNode;
+    onError: (err: unknown) => void;
+    fallback: React.ReactNode;
+  },
+  { hasError: boolean }
+> {
+  constructor(props: {
+    children: React.ReactNode;
+    onError: (err: unknown) => void;
+    fallback: React.ReactNode;
+  }) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: unknown): void {
+    this.props.onError(error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return this.props.fallback;
+    }
+    return this.props.children;
+  }
+}
+
+function getMapsFallbackDescription(
+  code: string,
+  hasKey: boolean,
+  safeLat: number,
+  safeLon: number,
+  safeRadius: number,
+): { title: string; detail: string } {
+  if (!hasKey) {
+    return {
+      title: 'Kunci Google Maps belum dikonfigurasi dengan benar',
+      detail: `Atur kunci VITE_GOOGLE_MAPS_API_KEY yang valid agar peta interaktif tampil. Koordinat sekolah (${safeLat.toFixed(6)}, ${safeLon.toFixed(6)}) dan radius ${safeRadius} m tetap aktif melalui input manual atau GPS perangkat.`,
+    };
+  }
+  if (
+    code === 'InvalidKeyMapError' ||
+    code === 'ExpiredKeyMapError' ||
+    code === 'DeletedApiProjectMapError'
+  ) {
+    return {
+      title: 'Kunci Google Maps tidak valid atau kedaluwarsa',
+      detail: `Terdeteksi ${code}. Perbarui kunci VITE_GOOGLE_MAPS_API_KEY pada pengaturan aplikasi agar peta interaktif kembali tampil. Pengaturan koordinat manual dan pelacakan GPS perangkat (${safeLat.toFixed(6)}, ${safeLon.toFixed(6)} · radius ${safeRadius} m) tetap berjalan normal.`,
+    };
+  }
+  if (code === 'RefererNotAllowedMapError' || code === 'InvalidKeyOrUnauthorizedURLMapError') {
+    return {
+      title: 'Domain belum diizinkan oleh kunci Google Maps',
+      detail: `Terdeteksi ${code}. Tambahkan URL domain aplikasi ini pada pembatasan HTTP referrer di Google Cloud Console. Koordinat (${safeLat.toFixed(6)}, ${safeLon.toFixed(6)}) dan radius ${safeRadius} m tetap aktif.`,
+    };
+  }
+  if (
+    code === 'ApiNotActivatedMapError' ||
+    code === 'ProjectDeniedMapError' ||
+    code === 'BillingNotEnabledMapError'
+  ) {
+    return {
+      title: 'Layanan Maps JavaScript API belum aktif di Google Cloud',
+      detail: `Terdeteksi ${code}. Aktifkan Maps JavaScript API dan penagihan proyek pada Google Cloud Console. Koordinat (${safeLat.toFixed(6)}, ${safeLon.toFixed(6)}) dan radius ${safeRadius} m tetap berfungsi lewat GPS atau input manual.`,
+    };
+  }
+  return {
+    title: 'Peta Google Maps tidak dapat dimuat saat ini',
+    detail: `Koordinat geofence (${safeLat.toFixed(6)}, ${safeLon.toFixed(6)}) dan radius ${safeRadius} m tetap aktif dan dapat diatur secara manual atau lewat GPS perangkat.`,
+  };
+}
+
+function MapsFallbackCard({
+  code,
+  hasKey,
+  latitude,
+  longitude,
+  radiusMeters,
+}: {
+  code: string;
+  hasKey: boolean;
+  latitude: number;
+  longitude: number;
+  radiusMeters: number;
+}) {
+  const copy = getMapsFallbackDescription(code, hasKey, latitude, longitude, radiusMeters);
+  return (
+    <div className="h-[280px] w-full rounded-lg border border-amber-200 bg-amber-50 p-6 flex flex-col items-center justify-center text-center gap-2">
+      <AlertTriangle className="w-7 h-7 text-amber-700" aria-hidden="true" />
+      <div className="text-sm font-semibold text-amber-950">{copy.title}</div>
+      <p className="text-xs text-amber-900 max-w-lg leading-relaxed">{copy.detail}</p>
+      <div className="mt-1 inline-flex items-center gap-2 rounded bg-white/80 border border-amber-200 px-3 py-1 text-xs font-mono text-amber-950">
+        <MapPin className="w-3.5 h-3.5 text-amber-700" aria-hidden="true" />
+        <span>
+          {latitude.toFixed(6)}, {longitude.toFixed(6)} · Radius {radiusMeters} m
+        </span>
+      </div>
+    </div>
+  );
 }
 
 function GeofenceCircleOverlay({
@@ -83,10 +191,15 @@ function InteractiveMapSurface({
   primaryColor = '#0F2A4A',
   liveCoords,
   onSelectCoordinates,
-}: SchoolLocationMapProps & { liveCoords: { lat: number; lng: number } | null }) {
+  authErrorCode,
+}: SchoolLocationMapProps & {
+  liveCoords: { lat: number; lng: number } | null;
+  authErrorCode: string;
+}) {
   const status = useApiLoadingStatus();
   const map = useMap();
   const lastCenteredRef = useRef<string>('');
+  const safeColor = isHexColor(primaryColor) ? primaryColor : '#0F2A4A';
 
   useEffect(() => {
     const key = `${latitude.toFixed(6)},${longitude.toFixed(6)}`;
@@ -96,16 +209,27 @@ function InteractiveMapSurface({
     }
   }, [map, latitude, longitude]);
 
-  if (status === APILoadingStatus.FAILED || status === APILoadingStatus.AUTH_FAILURE) {
+  if (
+    authErrorCode ||
+    status === APILoadingStatus.FAILED ||
+    status === APILoadingStatus.AUTH_FAILURE
+  ) {
     return (
-      <div className="h-[360px] w-full rounded-lg border border-amber-200 bg-amber-50 p-6 flex flex-col items-center justify-center text-center gap-2">
-        <MapPin className="w-7 h-7 text-amber-700" aria-hidden="true" />
-        <div className="text-sm font-semibold text-amber-950">
-          Peta Google Maps tidak dapat dimuat saat ini
-        </div>
-        <p className="text-xs text-amber-900 max-w-md">
-          Koordinat geofence ({latitude.toFixed(6)}, {longitude.toFixed(6)}) dan radius {radiusMeters} m tetap aktif dan dapat diatur secara manual atau lewat GPS perangkat.
-        </p>
+      <MapsFallbackCard
+        code={authErrorCode || status}
+        hasKey
+        latitude={latitude}
+        longitude={longitude}
+        radiusMeters={radiusMeters}
+      />
+    );
+  }
+
+  // Only mount GoogleMap, AdvancedMarker, and GeofenceCircleOverlay once the API script is LOADED
+  if (status !== APILoadingStatus.LOADED) {
+    return (
+      <div className="h-[360px] w-full rounded-lg border border-slate-300 bg-slate-100 flex items-center justify-center text-xs font-medium text-slate-600">
+        Memuat peta Google Maps...
       </div>
     );
   }
@@ -132,7 +256,7 @@ function InteractiveMapSurface({
           position={{ lat: latitude, lng: longitude }}
           title={`Titik Pusat Sekolah: ${schoolName}`}
         >
-          <Pin background={primaryColor} borderColor="#0F2A4A" glyphColor="#FFFFFF" />
+          <Pin background={safeColor} borderColor="#0F2A4A" glyphColor="#FFFFFF" />
         </AdvancedMarker>
 
         {liveCoords && (
@@ -148,26 +272,36 @@ function InteractiveMapSurface({
           latitude={latitude}
           longitude={longitude}
           radiusMeters={radiusMeters}
-          primaryColor={primaryColor}
+          primaryColor={safeColor}
         />
       </GoogleMap>
-      {status !== APILoadingStatus.LOADED && (
-        <div className="absolute inset-0 bg-slate-100/80 flex items-center justify-center text-xs font-medium text-slate-600 pointer-events-none">
-          Memuat peta Google Maps...
-        </div>
-      )}
     </div>
   );
 }
 
 export function SchoolLocationMap(props: SchoolLocationMapProps) {
-  const apiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY ?? '').trim();
+  const rawApiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY ?? '').trim();
+  const hasUsableKey = isUsableMapsApiKey(rawApiKey);
+
+  const [authErrorCode, setAuthErrorCode] = useState<string>(() => {
+    const win = window as unknown as { __gmpLastAuthErrorCode?: string };
+    return win.__gmpLastAuthErrorCode ?? '';
+  });
   const [trackingLive, setTrackingLive] = useState(false);
   const [liveCoords, setLiveCoords] = useState<{ lat: number; lng: number; accuracy?: number } | null>(
     null,
   );
   const [gpsError, setGpsError] = useState('');
   const watchIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const handleAuthError = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ code?: string }>).detail;
+      setAuthErrorCode(detail?.code || 'InvalidKeyMapError');
+    };
+    window.addEventListener('gmp-auth-error', handleAuthError);
+    return () => window.removeEventListener('gmp-auth-error', handleAuthError);
+  }, []);
 
   useEffect(() => {
     if (!trackingLive) {
@@ -211,6 +345,16 @@ export function SchoolLocationMap(props: SchoolLocationMapProps) {
   const safeLat = Number.isFinite(props.latitude) ? props.latitude : -7.7872;
   const safeLon = Number.isFinite(props.longitude) ? props.longitude : 110.4085;
   const safeRadius = Number.isFinite(props.radiusMeters) ? Math.max(20, props.radiusMeters) : 150;
+
+  const fallbackElement = (
+    <MapsFallbackCard
+      code={authErrorCode || 'FAILED'}
+      hasKey={hasUsableKey}
+      latitude={safeLat}
+      longitude={safeLon}
+      radiusMeters={safeRadius}
+    />
+  );
 
   return (
     <div className="space-y-3">
@@ -264,28 +408,30 @@ export function SchoolLocationMap(props: SchoolLocationMapProps) {
         </div>
       )}
 
-      {!apiKey ? (
-        <div className="h-[240px] w-full rounded-lg border border-slate-300 bg-slate-50 p-6 flex flex-col items-center justify-center text-center gap-2">
-          <MapPin className="w-7 h-7 text-slate-500" aria-hidden="true" />
-          <div className="text-sm font-semibold text-slate-800">
-            Kunci Google Maps belum aktif di lingkungan ini
-          </div>
-          <p className="text-xs text-slate-600 max-w-md">
-            Koordinat sekolah aktif saat ini:{' '}
-            <span className="font-mono font-semibold">{safeLat}, {safeLon}</span> · Radius{' '}
-            <span className="font-mono font-semibold">{safeRadius} m</span>.
-          </p>
-        </div>
+      {!hasUsableKey || authErrorCode ? (
+        fallbackElement
       ) : (
-        <APIProvider apiKey={apiKey} libraries={['marker']} language="id" region="ID">
-          <InteractiveMapSurface
-            {...props}
-            latitude={safeLat}
-            longitude={safeLon}
-            radiusMeters={safeRadius}
-            liveCoords={liveCoords}
-          />
-        </APIProvider>
+        <MapsErrorBoundary
+          fallback={fallbackElement}
+          onError={() => setAuthErrorCode((prev) => prev || 'ScriptLoadError')}
+        >
+          <APIProvider
+            apiKey={rawApiKey}
+            libraries={['marker']}
+            language="id"
+            region="ID"
+            onError={() => setAuthErrorCode((prev) => prev || 'ScriptLoadError')}
+          >
+            <InteractiveMapSurface
+              {...props}
+              latitude={safeLat}
+              longitude={safeLon}
+              radiusMeters={safeRadius}
+              liveCoords={liveCoords}
+              authErrorCode={authErrorCode}
+            />
+          </APIProvider>
+        </MapsErrorBoundary>
       )}
     </div>
   );

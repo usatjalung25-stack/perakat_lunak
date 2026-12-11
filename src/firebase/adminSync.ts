@@ -1,0 +1,639 @@
+import type { User } from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import { isHexColor, sanitizePlainText } from '../shared/domain.ts';
+import type {
+  AnnouncementItem,
+  AttendanceRecord,
+  Classroom,
+  LearningTask,
+  ScheduleItem,
+  SchoolGeofenceSettings,
+} from '../shared/types.ts';
+import { db, handleFirestoreError, OperationType } from './client.ts';
+
+export interface AdminSyncTeacherInput {
+  id: string;
+  userId: string;
+  nip: string;
+  name: string;
+  subRole: string;
+  isHomeroom?: boolean;
+  isPicketOrBk?: boolean;
+}
+
+export interface AdminSyncStudentInput {
+  nis: string;
+  userId: string;
+  classId: string;
+  name: string;
+  className: string;
+  parentName: string;
+  parentUsername?: string;
+}
+
+export interface AdminSyncPayload {
+  settings: SchoolGeofenceSettings;
+  classes: Classroom[];
+  teachers: AdminSyncTeacherInput[];
+  students: AdminSyncStudentInput[];
+  schedules: ScheduleItem[];
+  announcements: AnnouncementItem[];
+  tasks: LearningTask[];
+  attendances: AttendanceRecord[];
+}
+
+export interface CloudRestorePayload {
+  settings: Partial<SchoolGeofenceSettings> | null;
+  classes: Classroom[];
+  teachers: AdminSyncTeacherInput[];
+  students: AdminSyncStudentInput[];
+  schedules: ScheduleItem[];
+  announcements: AnnouncementItem[];
+  tasks: LearningTask[];
+  attendances: AttendanceRecord[];
+}
+
+const VALID_ID_RE = /^[a-zA-Z0-9_-]+$/;
+const VALID_DAYS = new Set(['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu']);
+const VALID_ANNOUNCEMENT_CATS = new Set(['Umum', 'Penting', 'Jadwal', 'Ujian']);
+const VALID_ATTENDANCE_STATUSES = new Set(['Hadir', 'Izin', 'Sakit', 'Alpa']);
+const VALID_VERIFICATION_METHODS = new Set(['qr', 'sandi', 'guru', 'admin']);
+
+function toSafeDocId(raw: string, fallbackPrefix: string): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 128);
+  if (cleaned && VALID_ID_RE.test(cleaned)) {
+    return cleaned;
+  }
+  return `${fallbackPrefix}_1`;
+}
+
+function safeText(raw: unknown, maxLen: number, fallback = ''): string {
+  const cleaned = sanitizePlainText(raw, maxLen);
+  return cleaned || fallback;
+}
+
+function safeAssetUrl(raw: unknown): string {
+  const str = typeof raw === 'string' ? raw.trim() : '';
+  if (!str || str.startsWith('data:')) {
+    return '';
+  }
+  return str.slice(0, 500);
+}
+
+function buildPortalSettingsDoc(settings: SchoolGeofenceSettings, uid: string) {
+  const lat = Number.isFinite(settings.latitude)
+    ? Math.max(-90, Math.min(90, settings.latitude))
+    : -7.7872;
+  const lon = Number.isFinite(settings.longitude)
+    ? Math.max(-180, Math.min(180, settings.longitude))
+    : 110.4085;
+  const radius = Number.isFinite(settings.radiusMeters)
+    ? Math.max(20, Math.min(50000, Math.round(settings.radiusMeters)))
+    : 150;
+
+  return {
+    schoolName: safeText(settings.schoolName, 160, 'Sekolah SIAKAD'),
+    academicTerm: safeText(settings.academicTerm, 100, 'Semester Gasal'),
+    portalTitle: safeText(settings.portalTitle, 120, 'SIAKAD E-Learning'),
+    heroHeadline: safeText(settings.heroHeadline, 200, 'Portal Presensi & Pembelajaran Digital'),
+    heroDescription: safeText(settings.heroDescription, 600, ''),
+    heroBackgroundUrl: safeAssetUrl(settings.heroBackgroundUrl),
+    pageBackgroundColor: isHexColor(settings.pageBackgroundColor ?? '')
+      ? (settings.pageBackgroundColor as string).trim()
+      : '#F4F6F9',
+    primaryColor: isHexColor(settings.primaryColor) ? settings.primaryColor.trim() : '#0F2A4A',
+    sidebarColor: isHexColor(settings.sidebarColor) ? settings.sidebarColor.trim() : '#0F2A4A',
+    logoUrl: safeAssetUrl(settings.logoUrl),
+    latitude: lat,
+    longitude: lon,
+    radiusMeters: radius,
+    strictGeofence: Boolean(settings.strictGeofence),
+    updatedBy: safeText(settings.updatedBy, 120, 'Administrator'),
+    ownerUid: uid,
+  };
+}
+
+export async function ensureAdminMemberRecord(firebaseUser: User): Promise<void> {
+  const uid = toSafeDocId(firebaseUser.uid, 'admin');
+  const docPath = `admins/${uid}`;
+  const docRef = doc(db, 'admins', uid);
+
+  let existingSnap;
+  try {
+    existingSnap = await getDoc(docRef);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, docPath);
+  }
+
+  if (!existingSnap.exists()) {
+    try {
+      await setDoc(docRef, {
+        uid,
+        email: safeText(firebaseUser.email || 'admin@siakad.local', 160, 'admin@siakad.local'),
+        displayName: safeText(firebaseUser.displayName || firebaseUser.email || 'Admin Sekolah', 120, 'Admin Sekolah'),
+        ownerUid: uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, docPath);
+    }
+  }
+}
+
+export function computeAdminSyncFingerprint(data: AdminSyncPayload): string {
+  const settings = data.settings;
+  return JSON.stringify({
+    s: {
+      schoolName: settings.schoolName,
+      academicTerm: settings.academicTerm,
+      portalTitle: settings.portalTitle,
+      heroHeadline: settings.heroHeadline,
+      heroDescription: settings.heroDescription ?? '',
+      heroBackgroundUrl: safeAssetUrl(settings.heroBackgroundUrl),
+      pageBackgroundColor: settings.pageBackgroundColor ?? '#F4F6F9',
+      primaryColor: settings.primaryColor,
+      sidebarColor: settings.sidebarColor,
+      logoUrl: safeAssetUrl(settings.logoUrl),
+      latitude: settings.latitude,
+      longitude: settings.longitude,
+      radiusMeters: settings.radiusMeters,
+      strictGeofence: settings.strictGeofence,
+    },
+    c: data.classes,
+    t: data.teachers,
+    st: data.students,
+    sc: data.schedules,
+    a: data.announcements,
+    tk: data.tasks,
+    at: data.attendances.slice(0, 200),
+  });
+}
+
+async function listExistingDocIds(collectionName: string): Promise<Set<string>> {
+  try {
+    const snap = await getDocs(query(collection(db, collectionName), limit(500)));
+    return new Set(snap.docs.map((d) => d.id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, collectionName);
+  }
+}
+
+type SyncOp =
+  | { kind: 'set'; path: string; ref: ReturnType<typeof doc>; payload: Record<string, unknown> }
+  | { kind: 'update'; path: string; ref: ReturnType<typeof doc>; payload: Record<string, unknown> }
+  | { kind: 'delete'; path: string; ref: ReturnType<typeof doc> };
+
+async function commitBatchedOps(ops: SyncOp[]): Promise<void> {
+  const CHUNK_SIZE = 350;
+  for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+    const chunk = ops.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    for (const op of chunk) {
+      if (op.kind === 'set') {
+        batch.set(op.ref, op.payload);
+      } else if (op.kind === 'update') {
+        batch.update(op.ref, op.payload);
+      } else {
+        batch.delete(op.ref);
+      }
+    }
+    try {
+      await batch.commit();
+    } catch (err) {
+      const sample = chunk[0];
+      const opType =
+        sample?.kind === 'delete'
+          ? OperationType.DELETE
+          : sample?.kind === 'update'
+            ? OperationType.UPDATE
+            : OperationType.CREATE;
+      handleFirestoreError(err, opType, sample?.path ?? 'batch');
+    }
+  }
+}
+
+export async function syncAdminDataToFirestore(
+  firebaseUser: User,
+  data: AdminSyncPayload,
+): Promise<{ syncedCount: number }> {
+  const uid = toSafeDocId(firebaseUser.uid, 'admin');
+  await ensureAdminMemberRecord(firebaseUser);
+
+  const [
+    existingSettings,
+    existingClasses,
+    existingTeachers,
+    existingStudents,
+    existingSchedules,
+    existingAnnouncements,
+    existingTasks,
+    existingAttendances,
+  ] = await Promise.all([
+    listExistingDocIds('portal_settings'),
+    listExistingDocIds('classes'),
+    listExistingDocIds('teachers'),
+    listExistingDocIds('students'),
+    listExistingDocIds('schedules'),
+    listExistingDocIds('announcements'),
+    listExistingDocIds('tasks'),
+    listExistingDocIds('attendances'),
+  ]);
+
+  const ops: SyncOp[] = [];
+
+  // 1. Portal settings
+  const settingsData = buildPortalSettingsDoc(data.settings, uid);
+  const settingsRef = doc(db, 'portal_settings', 'main');
+  if (existingSettings.has('main')) {
+    const { ownerUid: _omitOwner, ...mutableSettings } = settingsData;
+    ops.push({
+      kind: 'update',
+      path: 'portal_settings/main',
+      ref: settingsRef,
+      payload: { ...mutableSettings, updatedAt: serverTimestamp() },
+    });
+  } else {
+    ops.push({
+      kind: 'set',
+      path: 'portal_settings/main',
+      ref: settingsRef,
+      payload: { ...settingsData, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
+    });
+  }
+
+  // 2. Classes
+  const desiredClassIds = new Set<string>();
+  for (const cls of data.classes) {
+    const docId = toSafeDocId(cls.id, 'cls');
+    desiredClassIds.add(docId);
+    const ref = doc(db, 'classes', docId);
+    const mutable = {
+      name: safeText(cls.name, 100, docId),
+      homeroomTeacherId: safeText(cls.homeroomTeacherId, 128, ''),
+    };
+    if (existingClasses.has(docId)) {
+      ops.push({ kind: 'update', path: `classes/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
+    } else {
+      ops.push({
+        kind: 'set',
+        path: `classes/${docId}`,
+        ref,
+        payload: { id: docId, ...mutable, ownerUid: uid, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
+      });
+    }
+  }
+  for (const oldId of existingClasses) {
+    if (!desiredClassIds.has(oldId)) {
+      ops.push({ kind: 'delete', path: `classes/${oldId}`, ref: doc(db, 'classes', oldId) });
+    }
+  }
+
+  // 3. Teachers
+  const desiredTeacherIds = new Set<string>();
+  for (const t of data.teachers) {
+    const docId = toSafeDocId(t.id, 'guru');
+    desiredTeacherIds.add(docId);
+    const ref = doc(db, 'teachers', docId);
+    const mutable = {
+      userId: safeText(t.userId, 128, docId),
+      nip: safeText(t.nip, 64, docId),
+      name: safeText(t.name, 140, docId),
+      subRole: safeText(t.subRole, 160, ''),
+      isHomeroom: Boolean(t.isHomeroom),
+      isPicketOrBk: Boolean(t.isPicketOrBk),
+    };
+    if (existingTeachers.has(docId)) {
+      ops.push({ kind: 'update', path: `teachers/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
+    } else {
+      ops.push({
+        kind: 'set',
+        path: `teachers/${docId}`,
+        ref,
+        payload: { id: docId, ...mutable, ownerUid: uid, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
+      });
+    }
+  }
+  for (const oldId of existingTeachers) {
+    if (!desiredTeacherIds.has(oldId)) {
+      ops.push({ kind: 'delete', path: `teachers/${oldId}`, ref: doc(db, 'teachers', oldId) });
+    }
+  }
+
+  // 4. Students
+  const desiredStudentIds = new Set<string>();
+  for (const st of data.students) {
+    const docId = toSafeDocId(st.userId || st.nis, 'stu');
+    desiredStudentIds.add(docId);
+    const ref = doc(db, 'students', docId);
+    const mutable = {
+      nis: safeText(st.nis, 64, docId),
+      name: safeText(st.name, 140, st.nis),
+      classId: safeText(st.classId, 128, 'cls'),
+      className: safeText(st.className, 100, ''),
+      parentName: safeText(st.parentName, 140, ''),
+      parentUsername: safeText(st.parentUsername ?? '', 80, ''),
+    };
+    if (existingStudents.has(docId)) {
+      ops.push({ kind: 'update', path: `students/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
+    } else {
+      ops.push({
+        kind: 'set',
+        path: `students/${docId}`,
+        ref,
+        payload: { userId: docId, ...mutable, ownerUid: uid, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
+      });
+    }
+  }
+  for (const oldId of existingStudents) {
+    if (!desiredStudentIds.has(oldId)) {
+      ops.push({ kind: 'delete', path: `students/${oldId}`, ref: doc(db, 'students', oldId) });
+    }
+  }
+
+  // 5. Schedules
+  const desiredScheduleIds = new Set<string>();
+  for (const sc of data.schedules) {
+    const docId = toSafeDocId(sc.id, 'sch');
+    desiredScheduleIds.add(docId);
+    const ref = doc(db, 'schedules', docId);
+    const mutable = {
+      classId: safeText(sc.classId, 128, 'cls'),
+      teacherId: safeText(sc.teacherId, 128, 'guru'),
+      subject: safeText(sc.subject, 120, 'Mata Pelajaran'),
+      dayOfWeek: VALID_DAYS.has(sc.dayOfWeek) ? sc.dayOfWeek : 'Senin',
+      timeSlot: safeText(sc.timeSlot, 60, '07:30 - 09:00'),
+      room: safeText(sc.room, 100, 'Ruang Kelas'),
+    };
+    if (existingSchedules.has(docId)) {
+      ops.push({ kind: 'update', path: `schedules/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
+    } else {
+      ops.push({
+        kind: 'set',
+        path: `schedules/${docId}`,
+        ref,
+        payload: { id: docId, ...mutable, ownerUid: uid, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
+      });
+    }
+  }
+  for (const oldId of existingSchedules) {
+    if (!desiredScheduleIds.has(oldId)) {
+      ops.push({ kind: 'delete', path: `schedules/${oldId}`, ref: doc(db, 'schedules', oldId) });
+    }
+  }
+
+  // 6. Announcements
+  const desiredAnnouncementIds = new Set<string>();
+  for (const ann of data.announcements) {
+    const docId = toSafeDocId(ann.id, 'ann');
+    desiredAnnouncementIds.add(docId);
+    const ref = doc(db, 'announcements', docId);
+    const mutable = {
+      title: safeText(ann.title, 180, 'Pengumuman'),
+      content: safeText(ann.content, 2000, '-'),
+      category: VALID_ANNOUNCEMENT_CATS.has(ann.category) ? ann.category : 'Umum',
+      classId: safeText(ann.classId, 128, 'ALL'),
+      authorName: safeText(ann.authorName, 140, 'Admin'),
+    };
+    if (existingAnnouncements.has(docId)) {
+      ops.push({ kind: 'update', path: `announcements/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
+    } else {
+      ops.push({
+        kind: 'set',
+        path: `announcements/${docId}`,
+        ref,
+        payload: { id: docId, ...mutable, ownerUid: uid, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
+      });
+    }
+  }
+  for (const oldId of existingAnnouncements) {
+    if (!desiredAnnouncementIds.has(oldId)) {
+      ops.push({ kind: 'delete', path: `announcements/${oldId}`, ref: doc(db, 'announcements', oldId) });
+    }
+  }
+
+  // 7. Tasks & Pretests
+  const desiredTaskIds = new Set<string>();
+  for (const tk of data.tasks) {
+    const docId = toSafeDocId(tk.id, 'tsk');
+    desiredTaskIds.add(docId);
+    const ref = doc(db, 'tasks', docId);
+    const boundedQuestions = Array.isArray(tk.questions)
+      ? tk.questions.slice(0, 50).map((q, idx) => ({
+          id: safeText(q.id, 32, `q${idx + 1}`),
+          prompt: safeText(q.prompt, 500, 'Soal'),
+          options: Array.isArray(q.options) ? q.options.slice(0, 6).map((o) => safeText(o, 200, 'Pilihan')) : [],
+          correctIndex: typeof q.correctIndex === 'number' ? Math.max(0, Math.min(5, Math.round(q.correctIndex))) : 0,
+        }))
+      : [];
+    const mutable: Record<string, unknown> = {
+      type: tk.type === 'pretest' ? 'pretest' : 'tugas',
+      title: safeText(tk.title, 180, 'Tugas'),
+      subject: safeText(tk.subject, 120, 'Umum'),
+      classId: safeText(tk.classId, 128, 'ALL'),
+      description: safeText(tk.description, 2000, ''),
+      deadline: safeText(tk.deadline, 64, new Date().toISOString().slice(0, 16)),
+      durationMinutes:
+        typeof tk.durationMinutes === 'number' && Number.isFinite(tk.durationMinutes)
+          ? Math.max(1, Math.min(300, Math.round(tk.durationMinutes)))
+          : 15,
+      createdByName: safeText(tk.createdByName, 140, 'Admin'),
+      createdByRole:
+        tk.createdByRole === 'admin' || tk.createdByRole === 'guru' ? tk.createdByRole : 'admin',
+      questionCount: boundedQuestions.length,
+      questions: boundedQuestions,
+    };
+    if (existingTasks.has(docId)) {
+      ops.push({ kind: 'update', path: `tasks/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
+    } else {
+      ops.push({
+        kind: 'set',
+        path: `tasks/${docId}`,
+        ref,
+        payload: { id: docId, ...mutable, ownerUid: uid, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
+      });
+    }
+  }
+  for (const oldId of existingTasks) {
+    if (!desiredTaskIds.has(oldId)) {
+      ops.push({ kind: 'delete', path: `tasks/${oldId}`, ref: doc(db, 'tasks', oldId) });
+    }
+  }
+
+  // 8. Attendances (sync up to latest 250 records cleanly)
+  const desiredAttendanceIds = new Set<string>();
+  for (const att of data.attendances.slice(0, 250)) {
+    const docId = toSafeDocId(att.id, 'att');
+    desiredAttendanceIds.add(docId);
+    const ref = doc(db, 'attendances', docId);
+    const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(att.date)
+      ? att.date
+      : new Date().toISOString().slice(0, 10);
+    const mutable = {
+      nis: safeText(att.nis, 64, '0'),
+      scheduleId: safeText(att.scheduleId, 128, 'sch'),
+      date: safeDate,
+      status: VALID_ATTENDANCE_STATUSES.has(att.status) ? att.status : 'Hadir',
+      recordedBy: safeText(att.recordedBy, 140, 'Admin'),
+      recordedAt: safeText(att.recordedAt, 64, new Date().toISOString()),
+      note: safeText(att.note ?? '', 500, ''),
+      verificationMethod: VALID_VERIFICATION_METHODS.has(att.verificationMethod ?? '')
+        ? att.verificationMethod
+        : 'admin',
+      editedByAdmin: Boolean(att.editedByAdmin),
+    };
+    if (existingAttendances.has(docId)) {
+      ops.push({ kind: 'update', path: `attendances/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
+    } else {
+      ops.push({
+        kind: 'set',
+        path: `attendances/${docId}`,
+        ref,
+        payload: { id: docId, ...mutable, ownerUid: uid, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
+      });
+    }
+  }
+  for (const oldId of existingAttendances) {
+    if (!desiredAttendanceIds.has(oldId)) {
+      ops.push({ kind: 'delete', path: `attendances/${oldId}`, ref: doc(db, 'attendances', oldId) });
+    }
+  }
+
+  await commitBatchedOps(ops);
+  return { syncedCount: ops.length };
+}
+
+export async function loadAdminDataFromFirestore(firebaseUser: User): Promise<CloudRestorePayload> {
+  await ensureAdminMemberRecord(firebaseUser);
+
+  let settings: Partial<SchoolGeofenceSettings> | null = null;
+  try {
+    const settingsSnap = await getDoc(doc(db, 'portal_settings', 'main'));
+    if (settingsSnap.exists()) {
+      const raw = settingsSnap.data();
+      settings = {
+        schoolName: String(raw.schoolName ?? ''),
+        academicTerm: String(raw.academicTerm ?? ''),
+        portalTitle: String(raw.portalTitle ?? ''),
+        heroHeadline: String(raw.heroHeadline ?? ''),
+        heroDescription: typeof raw.heroDescription === 'string' ? raw.heroDescription : '',
+        heroBackgroundUrl: typeof raw.heroBackgroundUrl === 'string' ? raw.heroBackgroundUrl : '',
+        pageBackgroundColor: typeof raw.pageBackgroundColor === 'string' ? raw.pageBackgroundColor : '#F4F6F9',
+        primaryColor: String(raw.primaryColor ?? '#0F2A4A'),
+        sidebarColor: String(raw.sidebarColor ?? '#0F2A4A'),
+        logoUrl: typeof raw.logoUrl === 'string' ? raw.logoUrl : '',
+        latitude: Number(raw.latitude ?? -7.7872),
+        longitude: Number(raw.longitude ?? 110.4085),
+        radiusMeters: Number(raw.radiusMeters ?? 150),
+        strictGeofence: Boolean(raw.strictGeofence),
+      };
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'portal_settings/main');
+  }
+
+  async function readCol<T>(name: string, mapper: (raw: Record<string, unknown>, id: string) => T): Promise<T[]> {
+    try {
+      const snap = await getDocs(query(collection(db, name), limit(500)));
+      return snap.docs.map((d) => mapper(d.data() as Record<string, unknown>, d.id));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, name);
+    }
+  }
+
+  const [classes, teachers, students, schedules, announcements, tasks, attendances] = await Promise.all([
+    readCol<Classroom>('classes', (r, id) => ({
+      id: String(r.id ?? id),
+      name: String(r.name ?? ''),
+      homeroomTeacherId: String(r.homeroomTeacherId ?? ''),
+    })),
+    readCol<AdminSyncTeacherInput>('teachers', (r, id) => ({
+      id: String(r.id ?? id),
+      userId: String(r.userId ?? ''),
+      nip: String(r.nip ?? ''),
+      name: String(r.name ?? ''),
+      subRole: String(r.subRole ?? ''),
+      isHomeroom: Boolean(r.isHomeroom),
+      isPicketOrBk: Boolean(r.isPicketOrBk),
+    })),
+    readCol<AdminSyncStudentInput>('students', (r, id) => ({
+      nis: String(r.nis ?? ''),
+      userId: String(r.userId ?? id),
+      classId: String(r.classId ?? ''),
+      name: String(r.name ?? ''),
+      className: String(r.className ?? ''),
+      parentName: String(r.parentName ?? ''),
+      parentUsername: typeof r.parentUsername === 'string' ? r.parentUsername : '',
+    })),
+    readCol<ScheduleItem>('schedules', (r, id) => ({
+      id: String(r.id ?? id),
+      classId: String(r.classId ?? ''),
+      teacherId: String(r.teacherId ?? ''),
+      subject: String(r.subject ?? ''),
+      dayOfWeek: String(r.dayOfWeek ?? 'Senin'),
+      timeSlot: String(r.timeSlot ?? '07:30 - 09:00'),
+      room: String(r.room ?? 'Ruang Kelas'),
+    })),
+    readCol<AnnouncementItem>('announcements', (r, id) => ({
+      id: String(r.id ?? id),
+      title: String(r.title ?? ''),
+      content: String(r.content ?? ''),
+      category: (r.category as AnnouncementItem['category']) ?? 'Umum',
+      classId: String(r.classId ?? 'ALL'),
+      authorUserId: String(r.ownerUid ?? 'u-admin'),
+      authorName: String(r.authorName ?? 'Admin'),
+      createdAt: new Date().toISOString(),
+    })),
+    readCol<LearningTask>('tasks', (r, id) => ({
+      id: String(r.id ?? id),
+      type: r.type === 'pretest' ? 'pretest' : 'tugas',
+      title: String(r.title ?? ''),
+      subject: String(r.subject ?? ''),
+      classId: String(r.classId ?? 'ALL'),
+      description: String(r.description ?? ''),
+      deadline: String(r.deadline ?? ''),
+      durationMinutes: typeof r.durationMinutes === 'number' ? r.durationMinutes : undefined,
+      createdByUserId: String(r.ownerUid ?? 'u-admin'),
+      createdByName: String(r.createdByName ?? 'Admin'),
+      createdByRole: (r.createdByRole as LearningTask['createdByRole']) ?? 'admin',
+      questions: Array.isArray(r.questions) ? (r.questions as LearningTask['questions']) : undefined,
+      createdAt: new Date().toISOString(),
+    })),
+    readCol<AttendanceRecord>('attendances', (r, id) => ({
+      id: String(r.id ?? id),
+      nis: String(r.nis ?? ''),
+      scheduleId: String(r.scheduleId ?? ''),
+      date: String(r.date ?? ''),
+      status: (r.status as AttendanceRecord['status']) ?? 'Hadir',
+      recordedBy: String(r.recordedBy ?? 'Admin'),
+      recordedAt: String(r.recordedAt ?? new Date().toISOString()),
+      note: typeof r.note === 'string' ? r.note : undefined,
+      verificationMethod: (r.verificationMethod as AttendanceRecord['verificationMethod']) ?? 'admin',
+      editedByAdmin: Boolean(r.editedByAdmin),
+    })),
+  ]);
+
+  return {
+    settings,
+    classes,
+    teachers,
+    students,
+    schedules,
+    announcements,
+    tasks,
+    attendances,
+  };
+}

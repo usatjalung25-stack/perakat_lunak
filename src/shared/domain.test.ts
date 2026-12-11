@@ -16,6 +16,7 @@ import {
   parseQrPayload,
   verifyQrOrCodeInput,
   isHexColor,
+  isUsableMapsApiKey,
   formatTimerSeconds,
   computePretestRemainingSeconds,
   parseGeminiQuestionsPayload,
@@ -227,3 +228,17 @@ test('checkAttendanceScheduleTime detects on-time, grace period, and late check-
   assert.equal(lateRes.isLate, true);
   assert.equal(lateRes.lateMinutes, 30);
 });
+
+test('isUsableMapsApiKey rejects placeholders, empty, and malformed keys while accepting real key formats', () => {
+  assert.equal(isUsableMapsApiKey(''), false);
+  assert.equal(isUsableMapsApiKey('   '), false);
+  assert.equal(isUsableMapsApiKey(undefined), false);
+  assert.equal(isUsableMapsApiKey('MY_GOOGLE_MAPS_API_KEY'), false);
+  assert.equal(isUsableMapsApiKey('YOUR_API_KEY_HERE_12345'), false);
+  assert.equal(isUsableMapsApiKey('<GOOGLE_MAPS_KEY>'), false);
+  assert.equal(isUsableMapsApiKey('${VITE_GOOGLE_MAPS_API_KEY}'), false);
+  assert.equal(isUsableMapsApiKey('shortkey'), false);
+  assert.equal(isUsableMapsApiKey('AIzaSyD_invalid space_1234567890'), false);
+  assert.equal(isUsableMapsApiKey('AIzaSyD9aBcDefGhIjKlMnOpQrStUvWxYz12345'), true);
+});
+

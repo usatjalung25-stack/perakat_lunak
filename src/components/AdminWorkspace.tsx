@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Cloud,
+  CloudOff,
   AlertTriangle,
   BookOpenCheck,
   Check,
@@ -22,6 +24,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
+import type { User as FirebaseUser } from 'firebase/auth';
 import {
   apiRequest,
   downloadAdminBackup,
@@ -31,6 +34,17 @@ import {
   readStoredTab,
   writeStoredTab,
 } from '../api/client.ts';
+import {
+  signInWithGoogleForFirebase,
+  signOutFromFirebase,
+  subscribeFirebaseAuth,
+} from '../firebase/client.ts';
+import {
+  computeAdminSyncFingerprint,
+  loadAdminDataFromFirestore,
+  syncAdminDataToFirestore,
+  type AdminSyncPayload,
+} from '../firebase/adminSync.ts';
 import { formatLocalYmd, type ClassRecapRow } from '../shared/domain.ts';
 import type {
   AnnouncementItem,
@@ -56,6 +70,7 @@ interface AdminStudent {
   name: string;
   className: string;
   parentName: string;
+  parentUsername?: string;
 }
 
 interface AdminTeacher {
@@ -212,6 +227,15 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   const [studentClassFilter, setStudentClassFilter] = useState('ALL');
   const [inspectedStudentNis, setInspectedStudentNis] = useState<string | null>(null);
 
+  // Firebase Firestore cloud persistence state
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [firebaseReady, setFirebaseReady] = useState(false);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [cloudLastSyncAt, setCloudLastSyncAt] = useState<string | null>(null);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const lastSyncedFingerprintRef = useRef<string>('');
+  const cloudHydratedRef = useRef<boolean>(false);
+
   const loadData = useCallback(async (options?: { syncForms?: boolean }) => {
     setLoadError(null);
     try {
@@ -278,6 +302,191 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    const unsub = subscribeFirebaseAuth((fbUser) => {
+      setFirebaseUser(fbUser);
+      setFirebaseReady(true);
+      if (!fbUser) {
+        cloudHydratedRef.current = false;
+        lastSyncedFingerprintRef.current = '';
+      }
+    });
+    return unsub;
+  }, []);
+
+  const buildSyncPayload = useCallback((d: AdminDashboardData): AdminSyncPayload => {
+    return {
+      settings: d.settings,
+      classes: d.classes,
+      teachers: d.teachers,
+      students: d.students,
+      schedules: d.schedules,
+      announcements: d.announcements ?? [],
+      tasks: d.tasks,
+      attendances: d.attendances,
+    };
+  }, []);
+
+  const handleManualCloudRestore = useCallback(
+    async (silentIfEmpty = false) => {
+      if (!firebaseUser) return false;
+      setCloudSyncing(true);
+      setCloudError(null);
+      try {
+        const cloud = await loadAdminDataFromFirestore(firebaseUser);
+        const hasCloudData =
+          cloud.classes.length > 0 ||
+          cloud.teachers.length > 0 ||
+          cloud.students.length > 0 ||
+          cloud.schedules.length > 0 ||
+          cloud.announcements.length > 0 ||
+          cloud.tasks.length > 0 ||
+          cloud.attendances.length > 0 ||
+          cloud.settings !== null;
+
+        if (!hasCloudData) {
+          if (!silentIfEmpty) {
+            setFeedback({
+              type: 'err',
+              text: 'Belum ada data tersimpan di database Firestore untuk dipulihkan.',
+            });
+          }
+          return false;
+        }
+
+        await apiRequest('/api/admin/sync-firestore', {
+          method: 'POST',
+          body: JSON.stringify(cloud),
+        });
+        await refreshBranding();
+        await loadData({ syncForms: true });
+        setCloudLastSyncAt(new Date().toLocaleTimeString('id-ID'));
+        setFeedback({
+          type: 'ok',
+          text: `Data dari Firebase Firestore berhasil dipulihkan (${cloud.classes.length} kelas, ${cloud.teachers.length} guru, ${cloud.students.length} siswa, ${cloud.tasks.length} tugas).`,
+        });
+        return true;
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Gagal membaca data dari Firebase Firestore.';
+        setCloudError(msg);
+        if (!silentIfEmpty) {
+          setFeedback({ type: 'err', text: msg });
+        }
+        return false;
+      } finally {
+        setCloudSyncing(false);
+      }
+    },
+    [firebaseUser, loadData, refreshBranding],
+  );
+
+  const handleManualCloudPush = useCallback(async () => {
+    if (!firebaseUser || !data) return;
+    setCloudSyncing(true);
+    setCloudError(null);
+    try {
+      const payload = buildSyncPayload(data);
+      const fp = computeAdminSyncFingerprint(payload);
+      await syncAdminDataToFirestore(firebaseUser, payload);
+      lastSyncedFingerprintRef.current = fp;
+      cloudHydratedRef.current = true;
+      setCloudLastSyncAt(new Date().toLocaleTimeString('id-ID'));
+      setFeedback({
+        type: 'ok',
+        text: 'Seluruh data Admin berhasil disimpan permanen ke Firebase Firestore.',
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Gagal menyimpan data ke Firebase Firestore.';
+      setCloudError(msg);
+      setFeedback({ type: 'err', text: msg });
+    } finally {
+      setCloudSyncing(false);
+    }
+  }, [buildSyncPayload, data, firebaseUser]);
+
+  // Auto-hydrate if server is fresh/empty, otherwise debounced auto-sync Admin changes to Firestore
+  useEffect(() => {
+    if (!firebaseReady || !firebaseUser || !data) return;
+
+    let cancelled = false;
+    const payload = buildSyncPayload(data);
+    const fingerprint = computeAdminSyncFingerprint(payload);
+
+    if (!cloudHydratedRef.current) {
+      const serverLooksEmpty =
+        data.classes.length === 0 &&
+        data.teachers.length === 0 &&
+        data.students.length === 0 &&
+        data.schedules.length === 0 &&
+        data.tasks.length === 0;
+
+      const bootstrap = async () => {
+        if (serverLooksEmpty) {
+          const restored = await handleManualCloudRestore(true);
+          if (cancelled) return;
+          cloudHydratedRef.current = true;
+          if (restored) {
+            return;
+          }
+        } else {
+          cloudHydratedRef.current = true;
+        }
+
+        if (cancelled) return;
+        setCloudSyncing(true);
+        setCloudError(null);
+        try {
+          await syncAdminDataToFirestore(firebaseUser, payload);
+          if (!cancelled) {
+            lastSyncedFingerprintRef.current = fingerprint;
+            setCloudLastSyncAt(new Date().toLocaleTimeString('id-ID'));
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setCloudError(err instanceof Error ? err.message : 'Gagal sinkronisasi awal ke Firestore.');
+          }
+        } finally {
+          if (!cancelled) setCloudSyncing(false);
+        }
+      };
+
+      void bootstrap();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (fingerprint === lastSyncedFingerprintRef.current) {
+      return;
+    }
+
+    const timer = window.setTimeout(async () => {
+      if (cancelled) return;
+      setCloudSyncing(true);
+      setCloudError(null);
+      try {
+        await syncAdminDataToFirestore(firebaseUser, payload);
+        if (!cancelled) {
+          lastSyncedFingerprintRef.current = fingerprint;
+          setCloudLastSyncAt(new Date().toLocaleTimeString('id-ID'));
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setCloudError(err instanceof Error ? err.message : 'Gagal menyimpan perubahan ke Firestore.');
+        }
+      } finally {
+        if (!cancelled) setCloudSyncing(false);
+      }
+    }, 1000);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [buildSyncPayload, data, firebaseReady, firebaseUser, handleManualCloudRestore]);
 
   async function handleSaveSettings(e: React.FormEvent) {
     e.preventDefault();
@@ -1014,6 +1223,105 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
         </div>
       ) : (
         <>
+          <div className="mb-5 bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3 no-print">
+            <div className="flex items-start gap-3">
+              <div
+                className={`p-2 rounded-md shrink-0 ${
+                  firebaseUser
+                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                    : 'bg-slate-100 text-slate-700 border border-slate-200'
+                }`}
+              >
+                {firebaseUser ? (
+                  <Cloud className="w-4 h-4" aria-hidden="true" />
+                ) : (
+                  <CloudOff className="w-4 h-4" aria-hidden="true" />
+                )}
+              </div>
+              <div className="text-xs">
+                <div className="font-semibold text-slate-900 flex flex-wrap items-center gap-2">
+                  <span>Database Cloud Firebase Firestore</span>
+                  {firebaseUser ? (
+                    <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-medium">
+                      {cloudSyncing ? 'Menyimpan...' : 'Tersinkron Otomatis'}
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-medium">
+                      Belum Dihubungkan
+                    </span>
+                  )}
+                </div>
+                <p className="text-slate-600 mt-0.5">
+                  {firebaseUser ? (
+                    <>
+                      Terhubung sebagai <strong className="text-slate-800">{firebaseUser.email}</strong>
+                      {cloudLastSyncAt ? ` · Sinkronisasi terakhir ${cloudLastSyncAt}` : ''} — seluruh perubahan kelas, guru, siswa, jadwal, pengaturan, pengumuman, tugas, dan presensi tersimpan otomatis.
+                    </>
+                  ) : (
+                    'Hubungkan akun Google Admin agar seluruh hasil perubahan admin tersimpan permanen ke database Firestore dan dapat dipulihkan kapan saja.'
+                  )}
+                </p>
+                {cloudError && (
+                  <p className="text-red-700 mt-1 font-medium">
+                    Gangguan sinkronisasi Firestore: {cloudError}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {!firebaseUser ? (
+                <button
+                  type="button"
+                  disabled={!firebaseReady || cloudSyncing}
+                  onClick={async () => {
+                    setCloudError(null);
+                    try {
+                      await signInWithGoogleForFirebase();
+                    } catch (err) {
+                      setCloudError(
+                        err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.',
+                      );
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white hover:opacity-90 disabled:opacity-50"
+                >
+                  <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Hubungkan Google &amp; Simpan ke Firestore</span>
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={cloudSyncing}
+                    onClick={() => void handleManualCloudPush()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white hover:opacity-90 disabled:opacity-50"
+                  >
+                    <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{cloudSyncing ? 'Menyimpan...' : 'Simpan ke Firestore'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={cloudSyncing}
+                    onClick={() => void handleManualCloudRestore(false)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Muat dari Firestore</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={cloudSyncing}
+                    onClick={() => void signOutFromFirebase()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50"
+                  >
+                    <span>Putuskan</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
           {activeTab === 'ringkasan' && (
             <div className="space-y-6">
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">

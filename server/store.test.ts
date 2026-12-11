@@ -617,6 +617,29 @@ test('Security hardening: RBAC, private leave attachments, parent notifications,
     assert.equal(reloadedDb.students.length, 1);
     assert.equal(reloadedDb.schedules.length, 1);
     assert.equal(reloadedDb.attendances.length, 1);
+
+    // 9. POST /api/admin/sync-firestore forbids non-admin and hydrates cloud records for admin
+    const stuSyncDenied = await fetch(`${baseUrl}/api/admin/sync-firestore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${stuToken}` },
+      body: JSON.stringify({ classes: [{ id: 'cls-bad', name: 'Hacked' }] }),
+    });
+    assert.equal(stuSyncDenied.status, 403);
+
+    const adminSyncOk = await fetch(`${baseUrl}/api/admin/sync-firestore`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({
+        settings: { schoolName: 'SMK Cloud Sync', primaryColor: '#1E3A8A' },
+        classes: [{ id: 'cls-cloud-1', name: 'XII TKJ 2', homeroomTeacherId: '' }],
+        teachers: [{ id: 't-cloud-1', userId: 'u-cloud-t1', nip: '19990011', name: 'Bu Cloud', subRole: 'Guru Mapel', isHomeroom: true, isPicketOrBk: false }],
+      }),
+    });
+    assert.equal(adminSyncOk.status, 200);
+    const adminSyncJson = (await adminSyncOk.json()) as { ok: boolean; counts: { classes: number; teachers: number } };
+    assert.equal(adminSyncJson.ok, true);
+    assert.equal(adminSyncJson.counts.classes, 2);
+    assert.equal(adminSyncJson.counts.teachers, 2);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     resetStoreCacheForTests();
