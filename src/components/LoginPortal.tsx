@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BookOpen,
   Eye,
@@ -11,7 +11,12 @@ import {
 import { apiRequest, setAuthToken } from '../api/client.ts';
 import type { PublicUser } from '../shared/types.ts';
 import { AcademicCrest } from './AcademicLogo.tsx';
-import { DEFAULT_BRANDING, resolveRoleTheme, useBranding } from './BrandContext.tsx';
+import {
+  DEFAULT_BRANDING,
+  resolveBannerVisuals,
+  resolveRoleTheme,
+  useBranding,
+} from './BrandContext.tsx';
 
 interface LoginResponse {
   token: string;
@@ -94,12 +99,28 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
     }
   }
 
+  const [heroImgFailed, setHeroImgFailed] = useState(false);
   const heroBgUrl = branding.heroBackgroundUrl ?? '';
-  const isGradientHeroBg = heroBgUrl === 'none';
+  const isGradientHeroBg = heroBgUrl === 'none' || heroImgFailed;
   const resolvedHeroImgSrc =
     heroBgUrl && heroBgUrl !== 'none'
       ? heroBgUrl
       : '/src/assets/images/campus_portal_hero_1796636306839.jpg';
+  const heroVisuals = resolveBannerVisuals({
+    fit: branding.heroBannerStyle?.fit,
+    position: branding.heroBannerStyle?.position,
+    overlayTone: branding.heroBannerStyle?.overlayTone ?? 'dark',
+    overlayOpacity: branding.heroBannerStyle?.overlayOpacity ?? 70,
+    height: branding.heroBannerStyle?.height,
+    sidebarColor: branding.sidebarColor,
+    primaryColor: branding.primaryColor,
+    hasImage: !isGradientHeroBg,
+  });
+
+  useEffect(() => {
+    setHeroImgFailed(false);
+  }, [heroBgUrl]);
+
   const heroDescriptionText = branding.heroDescription || DEFAULT_BRANDING.heroDescription;
   const studentTheme = resolveRoleTheme(branding, 'siswa');
   const teacherTheme = resolveRoleTheme(branding, 'guru');
@@ -138,39 +159,44 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
         {/* Left: Campus Banner & Role Architecture */}
         <div className="lg:col-span-7 space-y-6">
           <div
-            className="relative rounded-lg overflow-hidden border border-slate-200 bg-[var(--brand-sidebar,#0F2A4A)]"
-            style={
-              isGradientHeroBg
-                ? {
-                    background: `linear-gradient(135deg, ${branding.sidebarColor || '#0F2A4A'} 0%, ${branding.primaryColor || '#0F2A4A'} 100%)`,
-                  }
-                : undefined
-            }
+            className="relative rounded-lg overflow-hidden border border-slate-200"
+            style={{ background: heroVisuals.containerBackground }}
           >
             {isGradientHeroBg ? (
-              <div className="w-full h-64 sm:h-80" aria-hidden="true" />
+              <div className={`w-full ${heroVisuals.heroHeightClass}`} aria-hidden="true" />
             ) : (
               <img
                 src={resolvedHeroImgSrc}
                 alt={`Latar Belakang ${branding.schoolName}`}
                 referrerPolicy="no-referrer"
-                className="w-full h-64 sm:h-80 object-cover"
+                onError={() => setHeroImgFailed(true)}
+                className={`w-full ${heroVisuals.heroHeightClass} ${heroVisuals.objectFitClass}`}
+                style={{ objectPosition: heroVisuals.objectPosition }}
               />
             )}
             <div
-              className={`absolute inset-0 flex flex-col justify-end p-6 ${
-                isGradientHeroBg
-                  ? 'bg-gradient-to-t from-slate-950/60 via-slate-950/20 to-transparent'
-                  : 'bg-gradient-to-t from-slate-950/95 via-slate-950/65 to-slate-950/15'
-              }`}
+              className="absolute inset-0 flex flex-col justify-end p-6"
+              style={{ background: heroVisuals.overlayBackground }}
             >
-              <div className="text-xs font-medium text-amber-300 mb-1.5">
+              <div
+                className={`text-xs font-semibold mb-1.5 ${
+                  heroVisuals.isLightText ? 'text-amber-300' : 'text-slate-700'
+                }`}
+              >
                 {branding.schoolName} · Portal Akademik Terpadu
               </div>
-              <h1 className="font-display font-bold text-2xl sm:text-3xl text-white leading-tight max-w-2xl">
+              <h1
+                className={`font-display font-bold text-2xl sm:text-3xl leading-tight max-w-2xl ${
+                  heroVisuals.isLightText ? 'text-white' : 'text-slate-950'
+                }`}
+              >
                 {branding.heroHeadline}
               </h1>
-              <p className="text-sm text-slate-200 mt-2 max-w-xl leading-relaxed">
+              <p
+                className={`text-sm mt-2 max-w-xl leading-relaxed ${
+                  heroVisuals.isLightText ? 'text-slate-100' : 'text-slate-700'
+                }`}
+              >
                 {heroDescriptionText}
               </p>
             </div>

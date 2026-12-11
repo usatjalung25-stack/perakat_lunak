@@ -14,6 +14,7 @@ import { isHexColor, sanitizePlainText } from '../shared/domain.ts';
 import type {
   AnnouncementItem,
   AttendanceRecord,
+  BannerPhotoStyle,
   Classroom,
   LearningTask,
   ScheduleItem,
@@ -111,6 +112,7 @@ function buildPortalSettingsDoc(settings: SchoolGeofenceSettings, uid: string) {
     heroHeadline: safeText(settings.heroHeadline, 200, 'Portal Presensi & Pembelajaran Digital'),
     heroDescription: safeText(settings.heroDescription, 600, ''),
     heroBackgroundUrl: safeAssetUrl(settings.heroBackgroundUrl),
+    heroBannerStyleJson: JSON.stringify(settings.heroBannerStyle ?? {}).slice(0, 500),
     footerText: safeText(settings.footerText, 240, ''),
     roleThemesJson: JSON.stringify(settings.roleThemes ?? {}).slice(0, 8000),
     pageBackgroundColor: isHexColor(settings.pageBackgroundColor ?? '')
@@ -174,6 +176,7 @@ export function computeAdminSyncFingerprint(data: AdminSyncPayload): string {
       heroHeadline: settings.heroHeadline,
       heroDescription: settings.heroDescription ?? '',
       heroBackgroundUrl: safeAssetUrl(settings.heroBackgroundUrl),
+      heroBannerStyle: settings.heroBannerStyle ?? {},
       footerText: settings.footerText ?? '',
       roleThemes: settings.roleThemes ?? {},
       pageBackgroundColor: settings.pageBackgroundColor ?? '#F4F6F9',
@@ -547,6 +550,17 @@ export async function loadAdminDataFromFirestore(firebaseUser: User): Promise<Cl
           // Ignore malformed roleThemesJson
         }
       }
+      let parsedHeroBannerStyle: BannerPhotoStyle | undefined;
+      if (typeof raw.heroBannerStyleJson === 'string' && raw.heroBannerStyleJson.trim()) {
+        try {
+          const styleObj = JSON.parse(raw.heroBannerStyleJson) as BannerPhotoStyle;
+          if (styleObj && typeof styleObj === 'object' && !Array.isArray(styleObj)) {
+            parsedHeroBannerStyle = styleObj;
+          }
+        } catch {
+          // Ignore malformed heroBannerStyleJson
+        }
+      }
       settings = {
         schoolName: String(raw.schoolName ?? ''),
         academicTerm: String(raw.academicTerm ?? ''),
@@ -554,6 +568,7 @@ export async function loadAdminDataFromFirestore(firebaseUser: User): Promise<Cl
         heroHeadline: String(raw.heroHeadline ?? ''),
         heroDescription: typeof raw.heroDescription === 'string' ? raw.heroDescription : '',
         heroBackgroundUrl: typeof raw.heroBackgroundUrl === 'string' ? raw.heroBackgroundUrl : '',
+        heroBannerStyle: parsedHeroBannerStyle,
         footerText: typeof raw.footerText === 'string' ? raw.footerText : '',
         roleThemes: parsedRoleThemes,
         pageBackgroundColor: typeof raw.pageBackgroundColor === 'string' ? raw.pageBackgroundColor : '#F4F6F9',

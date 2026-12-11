@@ -50,6 +50,11 @@ import type {
   AnnouncementItem,
   AttendanceRecord,
   AttendanceStatus,
+  BannerHeightPreset,
+  BannerOverlayTone,
+  BannerPhotoFit,
+  BannerPhotoPosition,
+  BannerPhotoStyle,
   Classroom,
   CounselingRecord,
   LearningTask,
@@ -65,7 +70,13 @@ import type {
   UserRole,
 } from '../shared/types.ts';
 import { AcademicCrest, PasswordInput, PortalShell, StatusTag, type NavItem } from './AcademicLogo.tsx';
-import { DEFAULT_BRANDING, DEFAULT_ROLE_THEMES, useBranding } from './BrandContext.tsx';
+import {
+  DEFAULT_BANNER_STYLE,
+  DEFAULT_BRANDING,
+  DEFAULT_ROLE_THEMES,
+  resolveBannerVisuals,
+  useBranding,
+} from './BrandContext.tsx';
 import { PretestBuilderPanel } from './PretestBuilderPanel.tsx';
 import { SchoolLocationMap } from './SchoolLocationMap.tsx';
 
@@ -190,6 +201,10 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   const [logoFile, setLogoFile] = useState<{ name: string; base64: string } | null>(null);
   const [heroBgFile, setHeroBgFile] = useState<{ name: string; base64: string } | null>(null);
   const [heroBgMode, setHeroBgMode] = useState<'default' | 'gradient' | 'custom'>('default');
+  const [heroBannerStyle, setHeroBannerStyle] = useState<BannerPhotoStyle>(() => ({
+    ...DEFAULT_BANNER_STYLE,
+    overlayTone: 'dark',
+  }));
   const [roleThemes, setRoleThemes] = useState<RoleThemesConfig>(() => ({
     siswa: { ...DEFAULT_ROLE_THEMES.siswa },
     guru: { ...DEFAULT_ROLE_THEMES.guru },
@@ -322,6 +337,11 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
               ? 'custom'
               : 'default',
         );
+        setHeroBannerStyle({
+          ...DEFAULT_BANNER_STYLE,
+          overlayTone: 'dark',
+          ...(res.settings.heroBannerStyle ?? {}),
+        });
         const mergedRoles: RoleThemesConfig = {
           siswa: { ...DEFAULT_ROLE_THEMES.siswa, ...(res.settings.roleThemes?.siswa ?? {}) },
           guru: { ...DEFAULT_ROLE_THEMES.guru, ...(res.settings.roleThemes?.guru ?? {}) },
@@ -691,7 +711,21 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
     }
   }
 
-  function updateRoleThemeField(role: UserRole, field: keyof RolePortalTheme, value: string) {
+  function updateHeroBannerStyleField<K extends keyof BannerPhotoStyle>(
+    field: K,
+    value: BannerPhotoStyle[K],
+  ) {
+    setHeroBannerStyle((prev) => ({
+      ...prev,
+      [field]: value,
+    }));
+  }
+
+  function updateRoleThemeField<K extends keyof RolePortalTheme>(
+    role: UserRole,
+    field: K,
+    value: RolePortalTheme[K],
+  ) {
     setRoleThemes((prev) => ({
       ...prev,
       [role]: {
@@ -699,6 +733,53 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
         [field]: value,
       },
     }));
+  }
+
+  function applyHeroPhotoToRole(role: UserRole) {
+    if (heroBgFile) {
+      setRoleBannerFile({ role, name: heroBgFile.name, base64: heroBgFile.base64 });
+      setFeedback({
+        type: 'ok',
+        text: 'Foto Halaman Masuk disalin ke header peran ini. Klik Simpan Semua Tampilan untuk menerapkan.',
+      });
+      return;
+    }
+    if (branding.heroBackgroundUrl && branding.heroBackgroundUrl !== 'none') {
+      if (roleBannerFile?.role === role) {
+        setRoleBannerFile(null);
+      }
+      updateRoleThemeField(role, 'bannerBackgroundUrl', branding.heroBackgroundUrl);
+      setFeedback({
+        type: 'ok',
+        text: 'Foto Halaman Masuk diterapkan ke peran ini. Klik Simpan Semua Tampilan untuk menyimpan.',
+      });
+    }
+  }
+
+  function applyRolePhotoStyleToAll(sourceRole: UserRole) {
+    const src = roleThemes[sourceRole];
+    setRoleThemes((prev) => {
+      const next = { ...prev };
+      for (const r of ['siswa', 'guru', 'orang_tua', 'admin'] as const) {
+        next[r] = {
+          ...prev[r],
+          primaryColor: src.primaryColor,
+          sidebarColor: src.sidebarColor,
+          pageBackgroundColor: src.pageBackgroundColor,
+          bannerBackgroundUrl: src.bannerBackgroundUrl,
+          bannerFit: src.bannerFit,
+          bannerPosition: src.bannerPosition,
+          bannerOverlayTone: src.bannerOverlayTone,
+          bannerOverlayOpacity: src.bannerOverlayOpacity,
+          bannerHeight: src.bannerHeight,
+        };
+      }
+      return next;
+    });
+    setFeedback({
+      type: 'ok',
+      text: 'Warna tema dan pengaturan gaya foto disamakan ke semua peran. Klik Simpan Semua Tampilan untuk menyimpan.',
+    });
   }
 
   async function handleRoleBannerFileChange(
@@ -776,6 +857,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
           heroBgName: heroBgFile?.name,
           heroBgBase64: heroBgFile?.base64,
           useGradientHeroBackground: heroBgMode === 'gradient' && !heroBgFile,
+          heroBannerStyle,
           roleThemes,
           roleBannerTarget: roleBannerFile?.role,
           roleBannerName: roleBannerFile?.name,
@@ -2655,6 +2737,28 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
               activeRoleTheme?.sidebarColor || sidebarColor || '#0F2A4A';
             const previewBg =
               activeRoleTheme?.pageBackgroundColor || pageBackgroundColor || '#F4F6F9';
+            const globalHasImg = heroBgMode !== 'gradient' || Boolean(heroBgFile);
+            const globalPreviewVisuals = resolveBannerVisuals({
+              fit: heroBannerStyle.fit,
+              position: heroBannerStyle.position,
+              overlayTone: heroBannerStyle.overlayTone ?? 'dark',
+              overlayOpacity: heroBannerStyle.overlayOpacity ?? 70,
+              height: heroBannerStyle.height,
+              sidebarColor: previewSidebar,
+              primaryColor: previewPrimary,
+              hasImage: globalHasImg,
+            });
+            const roleHasImg = Boolean(activeRoleBannerPreview) && activeRoleBannerPreview !== 'none';
+            const rolePreviewVisuals = resolveBannerVisuals({
+              fit: activeRoleTheme?.bannerFit,
+              position: activeRoleTheme?.bannerPosition,
+              overlayTone: activeRoleTheme?.bannerOverlayTone ?? 'theme',
+              overlayOpacity: activeRoleTheme?.bannerOverlayOpacity ?? 70,
+              height: activeRoleTheme?.bannerHeight,
+              sidebarColor: previewSidebar,
+              primaryColor: previewPrimary,
+              hasImage: roleHasImg,
+            });
 
             return (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -2940,6 +3044,143 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                           )}
                         </div>
 
+                        <div className="p-4 bg-slate-50 border border-slate-200 rounded-md space-y-3">
+                          <div className="text-xs font-semibold text-slate-900">
+                            Penyesuaian Foto &amp; Keselarasan Tema Halaman Masuk
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <span className="block text-[11px] font-medium text-slate-600 mb-1">
+                                Bingkai Foto
+                              </span>
+                              <div className="flex gap-1.5">
+                                {([
+                                  ['cover', 'Penuhi Bingkai'],
+                                  ['contain', 'Utuh Tanpa Potong'],
+                                ] as Array<[BannerPhotoFit, string]>).map(([val, lbl]) => (
+                                  <button
+                                    key={val}
+                                    type="button"
+                                    onClick={() => updateHeroBannerStyleField('fit', val)}
+                                    className={`flex-1 px-2.5 py-1.5 text-[11px] font-medium rounded border whitespace-nowrap ${
+                                      (heroBannerStyle.fit ?? 'cover') === val
+                                        ? 'bg-slate-900 text-white border-slate-900'
+                                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    {lbl}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div>
+                              <span className="block text-[11px] font-medium text-slate-600 mb-1">
+                                Tinggi Banner
+                              </span>
+                              <div className="flex gap-1.5">
+                                {([
+                                  ['compact', 'Ringkas'],
+                                  ['normal', 'Sedang'],
+                                  ['tall', 'Tinggi'],
+                                ] as Array<[BannerHeightPreset, string]>).map(([val, lbl]) => (
+                                  <button
+                                    key={val}
+                                    type="button"
+                                    onClick={() => updateHeroBannerStyleField('height', val)}
+                                    className={`flex-1 px-2.5 py-1.5 text-[11px] font-medium rounded border whitespace-nowrap ${
+                                      (heroBannerStyle.height ?? 'normal') === val
+                                        ? 'bg-slate-900 text-white border-slate-900'
+                                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    {lbl}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div>
+                            <span className="block text-[11px] font-medium text-slate-600 mb-1">
+                              Posisi Fokus Foto
+                            </span>
+                            <div className="flex flex-wrap gap-1.5">
+                              {([
+                                ['top', 'Atas'],
+                                ['center', 'Tengah'],
+                                ['bottom', 'Bawah'],
+                                ['left', 'Kiri'],
+                                ['right', 'Kanan'],
+                              ] as Array<[BannerPhotoPosition, string]>).map(([val, lbl]) => (
+                                <button
+                                  key={val}
+                                  type="button"
+                                  onClick={() => updateHeroBannerStyleField('position', val)}
+                                  className={`px-2.5 py-1 text-[11px] font-medium rounded border whitespace-nowrap ${
+                                    (heroBannerStyle.position ?? 'center') === val
+                                      ? 'bg-slate-900 text-white border-slate-900'
+                                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  {lbl}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                            <div>
+                              <span className="block text-[11px] font-medium text-slate-600 mb-1">
+                                Paduan Lapisan Foto &amp; Tema
+                              </span>
+                              <div className="grid grid-cols-2 gap-1.5">
+                                {([
+                                  ['theme', 'Selaras Tema'],
+                                  ['dark', 'Gelap Kontras'],
+                                  ['light', 'Terang Lembut'],
+                                  ['none', 'Minimal Alami'],
+                                ] as Array<[BannerOverlayTone, string]>).map(([val, lbl]) => (
+                                  <button
+                                    key={val}
+                                    type="button"
+                                    onClick={() => updateHeroBannerStyleField('overlayTone', val)}
+                                    className={`px-2 py-1.5 text-[11px] font-medium rounded border whitespace-nowrap ${
+                                      (heroBannerStyle.overlayTone ?? 'dark') === val
+                                        ? 'bg-slate-900 text-white border-slate-900'
+                                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    {lbl}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div>
+                              <div className="flex items-center justify-between text-[11px] font-medium text-slate-600 mb-1">
+                                <label htmlFor="hero-overlay-opacity">Ketebalan Lapisan Warna</label>
+                                <span className="font-mono tabular-nums text-slate-900">
+                                  {heroBannerStyle.overlayOpacity ?? 70}%
+                                </span>
+                              </div>
+                              <input
+                                id="hero-overlay-opacity"
+                                type="range"
+                                min={0}
+                                max={90}
+                                step={5}
+                                value={heroBannerStyle.overlayOpacity ?? 70}
+                                onChange={(e) =>
+                                  updateHeroBannerStyleField('overlayOpacity', Number(e.target.value))
+                                }
+                                className="w-full accent-[var(--brand-primary,#0F2A4A)] cursor-pointer"
+                              />
+                            </div>
+                          </div>
+                        </div>
+
                         <div>
                           <label htmlFor="app-logo-upload" className="block text-xs font-semibold text-slate-700 mb-1.5">
                             Unggah Logo Sekolah Baru (PNG, JPG, WEBP, SVG — maks 2 MB)
@@ -2988,7 +3229,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                             </span>{' '}
                             dan kartu akses di Halaman Masuk.
                           </div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <button
                               type="button"
                               onClick={() => {
@@ -3003,6 +3244,13 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                               className="px-2.5 py-1 text-xs font-medium border border-slate-300 rounded bg-slate-50 hover:bg-slate-100 whitespace-nowrap"
                             >
                               Samakan Warna Global
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => applyRolePhotoStyleToAll(appearanceScope)}
+                              className="px-2.5 py-1 text-xs font-medium border border-slate-300 rounded bg-slate-50 hover:bg-slate-100 whitespace-nowrap"
+                            >
+                              Terapkan Gaya ke Semua Peran
                             </button>
                             <button
                               type="button"
@@ -3226,11 +3474,22 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                               onChange={(e) => void handleRoleBannerFileChange(appearanceScope, e)}
                               className="sr-only"
                             />
+                            {(heroBgFile || (branding.heroBackgroundUrl && branding.heroBackgroundUrl !== 'none')) && (
+                              <button
+                                type="button"
+                                onClick={() => applyHeroPhotoToRole(appearanceScope)}
+                                className="px-3 py-2 text-xs font-medium border border-slate-300 rounded-md bg-white hover:bg-slate-50 text-slate-700 whitespace-nowrap"
+                              >
+                                Gunakan Foto Halaman Masuk
+                              </button>
+                            )}
                             {(activeRoleBannerPreview || activeRoleTheme.bannerBackgroundUrl) && (
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setRoleBannerFile(null);
+                                  if (roleBannerFile?.role === appearanceScope) {
+                                    setRoleBannerFile(null);
+                                  }
                                   updateRoleThemeField(appearanceScope, 'bannerBackgroundUrl', '');
                                 }}
                                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-300 rounded-md hover:bg-slate-50 text-slate-700"
@@ -3245,6 +3504,149 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                               Foto header siap disimpan: {roleBannerFile.name}
                             </div>
                           )}
+                        </div>
+
+                        <div className="p-4 bg-slate-50 border border-slate-200 rounded-md space-y-3">
+                          <div className="text-xs font-semibold text-slate-900">
+                            Penyesuaian Foto &amp; Keselarasan Tema Portal Ini
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <span className="block text-[11px] font-medium text-slate-600 mb-1">
+                                Bingkai Foto
+                              </span>
+                              <div className="flex gap-1.5">
+                                {([
+                                  ['cover', 'Penuhi Bingkai'],
+                                  ['contain', 'Utuh Tanpa Potong'],
+                                ] as Array<[BannerPhotoFit, string]>).map(([val, lbl]) => (
+                                  <button
+                                    key={val}
+                                    type="button"
+                                    onClick={() => updateRoleThemeField(appearanceScope, 'bannerFit', val)}
+                                    className={`flex-1 px-2.5 py-1.5 text-[11px] font-medium rounded border whitespace-nowrap ${
+                                      (activeRoleTheme.bannerFit ?? 'cover') === val
+                                        ? 'bg-slate-900 text-white border-slate-900'
+                                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    {lbl}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div>
+                              <span className="block text-[11px] font-medium text-slate-600 mb-1">
+                                Tinggi Header
+                              </span>
+                              <div className="flex gap-1.5">
+                                {([
+                                  ['compact', 'Ringkas'],
+                                  ['normal', 'Sedang'],
+                                  ['tall', 'Tinggi'],
+                                ] as Array<[BannerHeightPreset, string]>).map(([val, lbl]) => (
+                                  <button
+                                    key={val}
+                                    type="button"
+                                    onClick={() => updateRoleThemeField(appearanceScope, 'bannerHeight', val)}
+                                    className={`flex-1 px-2.5 py-1.5 text-[11px] font-medium rounded border whitespace-nowrap ${
+                                      (activeRoleTheme.bannerHeight ?? 'normal') === val
+                                        ? 'bg-slate-900 text-white border-slate-900'
+                                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    {lbl}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div>
+                            <span className="block text-[11px] font-medium text-slate-600 mb-1">
+                              Posisi Fokus Foto
+                            </span>
+                            <div className="flex flex-wrap gap-1.5">
+                              {([
+                                ['top', 'Atas'],
+                                ['center', 'Tengah'],
+                                ['bottom', 'Bawah'],
+                                ['left', 'Kiri'],
+                                ['right', 'Kanan'],
+                              ] as Array<[BannerPhotoPosition, string]>).map(([val, lbl]) => (
+                                <button
+                                  key={val}
+                                  type="button"
+                                  onClick={() => updateRoleThemeField(appearanceScope, 'bannerPosition', val)}
+                                  className={`px-2.5 py-1 text-[11px] font-medium rounded border whitespace-nowrap ${
+                                    (activeRoleTheme.bannerPosition ?? 'center') === val
+                                      ? 'bg-slate-900 text-white border-slate-900'
+                                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  {lbl}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                            <div>
+                              <span className="block text-[11px] font-medium text-slate-600 mb-1">
+                                Paduan Lapisan Foto &amp; Tema
+                              </span>
+                              <div className="grid grid-cols-2 gap-1.5">
+                                {([
+                                  ['theme', 'Selaras Tema'],
+                                  ['dark', 'Gelap Kontras'],
+                                  ['light', 'Terang Lembut'],
+                                  ['none', 'Minimal Alami'],
+                                ] as Array<[BannerOverlayTone, string]>).map(([val, lbl]) => (
+                                  <button
+                                    key={val}
+                                    type="button"
+                                    onClick={() =>
+                                      updateRoleThemeField(appearanceScope, 'bannerOverlayTone', val)
+                                    }
+                                    className={`px-2 py-1.5 text-[11px] font-medium rounded border whitespace-nowrap ${
+                                      (activeRoleTheme.bannerOverlayTone ?? 'theme') === val
+                                        ? 'bg-slate-900 text-white border-slate-900'
+                                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    {lbl}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div>
+                              <div className="flex items-center justify-between text-[11px] font-medium text-slate-600 mb-1">
+                                <label htmlFor="role-overlay-opacity">Ketebalan Lapisan Warna</label>
+                                <span className="font-mono tabular-nums text-slate-900">
+                                  {activeRoleTheme.bannerOverlayOpacity ?? 70}%
+                                </span>
+                              </div>
+                              <input
+                                id="role-overlay-opacity"
+                                type="range"
+                                min={0}
+                                max={90}
+                                step={5}
+                                value={activeRoleTheme.bannerOverlayOpacity ?? 70}
+                                onChange={(e) =>
+                                  updateRoleThemeField(
+                                    appearanceScope,
+                                    'bannerOverlayOpacity',
+                                    Number(e.target.value),
+                                  )
+                                }
+                                className="w-full accent-[var(--brand-primary,#0F2A4A)] cursor-pointer"
+                              />
+                            </div>
+                          </div>
                         </div>
                       </>
                     ) : null}
@@ -3264,7 +3666,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                   </form>
                 </section>
 
-                <section className="lg:col-span-5 bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+                <section className="lg:col-span-5 lg:sticky lg:top-4 bg-white border border-slate-200 rounded-lg p-6 space-y-4">
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="font-display font-semibold text-sm text-slate-900">
                       Pratinjau Langsung ({scopeTabs.find((s) => s.id === appearanceScope)?.label})
@@ -3297,16 +3699,13 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                       {appearanceScope === 'global' ? (
                         <div
                           className="relative rounded-md overflow-hidden border border-slate-200"
-                          style={
-                            heroBgMode === 'gradient' && !heroBgFile
-                              ? {
-                                  background: `linear-gradient(135deg, ${previewSidebar} 0%, ${previewPrimary} 100%)`,
-                                }
-                              : undefined
-                          }
+                          style={{ background: globalPreviewVisuals.containerBackground }}
                         >
-                          {heroBgMode === 'gradient' && !heroBgFile ? (
-                            <div className="w-full h-40" aria-hidden="true" />
+                          {!globalHasImg ? (
+                            <div
+                              className={`w-full ${globalPreviewVisuals.previewHeroHeightClass}`}
+                              aria-hidden="true"
+                            />
                           ) : (
                             <img
                               src={
@@ -3316,51 +3715,79 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                                   : '/src/assets/images/campus_portal_hero_1796636306839.jpg')
                               }
                               alt="Pratinjau Latar Belakang Banner"
-                              className="w-full h-40 object-cover"
+                              className={`w-full ${globalPreviewVisuals.previewHeroHeightClass} ${globalPreviewVisuals.objectFitClass}`}
+                              style={{ objectPosition: globalPreviewVisuals.objectPosition }}
                             />
                           )}
-                          <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/55 to-slate-950/15 flex flex-col justify-end p-4">
-                            <div className="text-[10px] font-medium text-amber-300 mb-1">
+                          <div
+                            className="absolute inset-0 flex flex-col justify-end p-4"
+                            style={{ background: globalPreviewVisuals.overlayBackground }}
+                          >
+                            <div
+                              className={`text-[10px] font-semibold mb-1 ${
+                                globalPreviewVisuals.isLightText ? 'text-amber-300' : 'text-slate-700'
+                              }`}
+                            >
                               {schoolName || branding.schoolName} · Portal Akademik Terpadu
                             </div>
-                            <div className="font-display font-bold text-sm text-white leading-snug">
+                            <div
+                              className={`font-display font-bold text-sm leading-snug ${
+                                globalPreviewVisuals.isLightText ? 'text-white' : 'text-slate-950'
+                              }`}
+                            >
                               {heroHeadline || branding.heroHeadline}
                             </div>
-                            <p className="text-[11px] text-slate-200 mt-1 line-clamp-2">
+                            <p
+                              className={`text-[11px] mt-1 line-clamp-2 ${
+                                globalPreviewVisuals.isLightText ? 'text-slate-100' : 'text-slate-700'
+                              }`}
+                            >
                               {heroDescription || branding.heroDescription}
                             </p>
                           </div>
                         </div>
                       ) : activeRoleTheme ? (
                         <div
-                          className="relative rounded-md overflow-hidden border border-slate-200 text-white"
-                          style={{
-                            background: `linear-gradient(135deg, ${previewSidebar} 0%, ${previewPrimary} 100%)`,
-                          }}
+                          className={`relative rounded-md overflow-hidden border border-slate-200 flex ${rolePreviewVisuals.previewRoleMinHeightClass} ${
+                            rolePreviewVisuals.isLightText ? 'text-white' : 'text-slate-900'
+                          }`}
+                          style={{ background: rolePreviewVisuals.containerBackground }}
                         >
-                          {activeRoleBannerPreview && activeRoleBannerPreview !== 'none' && (
+                          {roleHasImg && (
                             <img
                               src={activeRoleBannerPreview}
                               alt="Pratinjau Header Peran"
-                              className="absolute inset-0 w-full h-full object-cover"
+                              className={`absolute inset-0 w-full h-full ${rolePreviewVisuals.objectFitClass}`}
+                              style={{ objectPosition: rolePreviewVisuals.objectPosition }}
                             />
                           )}
                           <div
-                            className={`relative p-4 space-y-1 ${
-                              activeRoleBannerPreview && activeRoleBannerPreview !== 'none'
-                                ? 'bg-slate-950/75'
-                                : 'bg-slate-950/15'
-                            }`}
+                            className="relative w-full p-4 flex items-end justify-between gap-3"
+                            style={{ background: rolePreviewVisuals.overlayBackground }}
                           >
-                            <div className="text-[10px] font-medium text-amber-300">
-                              {schoolName || branding.schoolName} · {activeRoleTheme.portalLabel}
+                            <div className="min-w-0 space-y-1">
+                              <div
+                                className={`text-[10px] font-semibold ${
+                                  rolePreviewVisuals.isLightText ? 'text-amber-300' : 'text-slate-700'
+                                }`}
+                              >
+                                {schoolName || branding.schoolName} · {activeRoleTheme.portalLabel}
+                              </div>
+                              <div
+                                className={`font-display font-bold text-sm ${
+                                  rolePreviewVisuals.isLightText ? 'text-white' : 'text-slate-950'
+                                }`}
+                              >
+                                {activeRoleTheme.welcomeTitle || '(Header Sambutan Dinonaktifkan)'}
+                              </div>
+                              <p
+                                className={`text-[11px] line-clamp-2 ${
+                                  rolePreviewVisuals.isLightText ? 'text-slate-100' : 'text-slate-700'
+                                }`}
+                              >
+                                {activeRoleTheme.welcomeSubtitle}
+                              </p>
                             </div>
-                            <div className="font-display font-bold text-sm text-white">
-                              {activeRoleTheme.welcomeTitle || '(Header Sambutan Dinonaktifkan)'}
-                            </div>
-                            <p className="text-[11px] text-slate-200 line-clamp-3">
-                              {activeRoleTheme.welcomeSubtitle}
-                            </p>
                           </div>
                         </div>
                       ) : null}

@@ -61,7 +61,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'schoolName', 'academicTerm', 'portalTitle', 'heroHeadline',
-          'heroDescription', 'heroBackgroundUrl', 'footerText', 'roleThemesJson',
+          'heroDescription', 'heroBackgroundUrl', 'heroBannerStyleJson', 'footerText', 'roleThemesJson',
           'pageBackgroundColor', 'primaryColor', 'sidebarColor', 'logoUrl',
           'latitude', 'longitude', 'radiusMeters', 'strictGeofence',
           'updatedBy', 'ownerUid', 'createdAt', 'updatedAt'
@@ -72,6 +72,7 @@ service cloud.firestore {
         && data.heroHeadline is string && data.heroHeadline.size() >= 1 && data.heroHeadline.size() <= 200
         && (!('heroDescription' in data) || (data.heroDescription is string && data.heroDescription.size() <= 600))
         && (!('heroBackgroundUrl' in data) || (data.heroBackgroundUrl is string && data.heroBackgroundUrl.size() <= 500))
+        && (!('heroBannerStyleJson' in data) || (data.heroBannerStyleJson is string && data.heroBannerStyleJson.size() <= 500))
         && (!('footerText' in data) || (data.footerText is string && data.footerText.size() <= 240))
         && (!('roleThemesJson' in data) || (data.roleThemesJson is string && data.roleThemesJson.size() <= 8000))
         && (!('pageBackgroundColor' in data) || isHexColorStr(data.pageBackgroundColor))
@@ -229,7 +230,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'schoolName', 'academicTerm', 'portalTitle', 'heroHeadline',
-            'heroDescription', 'heroBackgroundUrl', 'footerText', 'roleThemesJson',
+            'heroDescription', 'heroBackgroundUrl', 'heroBannerStyleJson', 'footerText', 'roleThemesJson',
             'pageBackgroundColor', 'primaryColor', 'sidebarColor', 'logoUrl',
             'latitude', 'longitude', 'radiusMeters', 'strictGeofence',
             'updatedBy', 'updatedAt'

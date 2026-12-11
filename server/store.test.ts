@@ -226,6 +226,13 @@ test('Express API app handles health, branding, login, and admin operations end-
         footerText: 'Portal Resmi SMK Uji Coba',
         heroBgName: 'campus-custom.svg',
         heroBgBase64: `data:image/svg+xml;base64,${svgBg}`,
+        heroBannerStyle: {
+          fit: 'contain',
+          position: 'top',
+          overlayTone: 'theme',
+          overlayOpacity: 55,
+          height: 'tall',
+        },
         roleThemes: {
           guru: {
             portalLabel: 'Portal Pendidik Kustom',
@@ -234,6 +241,11 @@ test('Express API app handles health, branding, login, and admin operations end-
             primaryColor: '#0F766E',
             sidebarColor: '#134E4A',
             pageBackgroundColor: '#F0FDFA',
+            bannerFit: 'contain',
+            bannerPosition: 'bottom',
+            bannerOverlayTone: 'theme',
+            bannerOverlayOpacity: 60,
+            bannerHeight: 'compact',
           },
           orang_tua: {
             portalLabel: 'Portal Wali Murid',
@@ -255,17 +267,38 @@ test('Express API app handles health, branding, login, and admin operations end-
         heroDescription: string;
         pageBackgroundColor: string;
         heroBackgroundUrl: string;
+        heroBannerStyle?: { fit?: string; position?: string; overlayTone?: string; overlayOpacity?: number; height?: string };
         footerText?: string;
-        roleThemes?: Record<string, { portalLabel?: string; welcomeTitle?: string; primaryColor?: string; bannerBackgroundUrl?: string }>;
+        roleThemes?: Record<string, {
+          portalLabel?: string;
+          welcomeTitle?: string;
+          primaryColor?: string;
+          bannerBackgroundUrl?: string;
+          bannerFit?: string;
+          bannerPosition?: string;
+          bannerOverlayTone?: string;
+          bannerOverlayOpacity?: number;
+          bannerHeight?: string;
+        }>;
       };
     };
     assert.equal(appJson.branding.heroDescription, 'Deskripsi Latar Kustom');
     assert.equal(appJson.branding.pageBackgroundColor, '#EEF2FF');
     assert.equal(appJson.branding.footerText, 'Portal Resmi SMK Uji Coba');
+    assert.equal(appJson.branding.heroBannerStyle?.fit, 'contain');
+    assert.equal(appJson.branding.heroBannerStyle?.position, 'top');
+    assert.equal(appJson.branding.heroBannerStyle?.overlayTone, 'theme');
+    assert.equal(appJson.branding.heroBannerStyle?.overlayOpacity, 55);
+    assert.equal(appJson.branding.heroBannerStyle?.height, 'tall');
     assert.ok(appJson.branding.heroBackgroundUrl.startsWith('/api/public/background/'));
     assert.equal(appJson.branding.roleThemes?.guru?.portalLabel, 'Portal Pendidik Kustom');
     assert.equal(appJson.branding.roleThemes?.guru?.welcomeTitle, 'Selamat Mengajar Bapak/Ibu');
     assert.equal(appJson.branding.roleThemes?.guru?.primaryColor, '#0F766E');
+    assert.equal(appJson.branding.roleThemes?.guru?.bannerFit, 'contain');
+    assert.equal(appJson.branding.roleThemes?.guru?.bannerPosition, 'bottom');
+    assert.equal(appJson.branding.roleThemes?.guru?.bannerOverlayTone, 'theme');
+    assert.equal(appJson.branding.roleThemes?.guru?.bannerOverlayOpacity, 60);
+    assert.equal(appJson.branding.roleThemes?.guru?.bannerHeight, 'compact');
     assert.ok(appJson.branding.roleThemes?.guru?.bannerBackgroundUrl?.startsWith('/api/public/background/'));
     assert.equal(appJson.branding.roleThemes?.orang_tua?.portalLabel, 'Portal Wali Murid');
     assert.equal(appJson.branding.roleThemes?.orang_tua?.primaryColor, '#7C3AED');

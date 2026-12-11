@@ -55,6 +55,7 @@ import type {
   AnnouncementCategory,
   AnnouncementItem,
   AttendanceStatus,
+  BannerPhotoStyle,
   LearningTask,
   LeaveCategory,
   ParentRecord,
@@ -148,6 +149,53 @@ function makeId(prefix: string): string {
 
 const ALL_PORTAL_ROLES: readonly UserRole[] = ['siswa', 'guru', 'orang_tua', 'admin'];
 
+function sanitizeBannerPhotoStyle(
+  incoming: unknown,
+  existing?: BannerPhotoStyle,
+): BannerPhotoStyle {
+  const base: BannerPhotoStyle = {
+    fit: existing?.fit === 'contain' ? 'contain' : 'cover',
+    position: existing?.position ?? 'center',
+    overlayTone: existing?.overlayTone ?? 'dark',
+    overlayOpacity:
+      typeof existing?.overlayOpacity === 'number' && Number.isFinite(existing.overlayOpacity)
+        ? Math.max(0, Math.min(90, Math.round(existing.overlayOpacity)))
+        : 70,
+    height: existing?.height ?? 'normal',
+  };
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+    return base;
+  }
+  const obj = incoming as Record<string, unknown>;
+  if (obj.fit === 'cover' || obj.fit === 'contain') {
+    base.fit = obj.fit;
+  }
+  if (
+    obj.position === 'center' ||
+    obj.position === 'top' ||
+    obj.position === 'bottom' ||
+    obj.position === 'left' ||
+    obj.position === 'right'
+  ) {
+    base.position = obj.position;
+  }
+  if (
+    obj.overlayTone === 'theme' ||
+    obj.overlayTone === 'dark' ||
+    obj.overlayTone === 'light' ||
+    obj.overlayTone === 'none'
+  ) {
+    base.overlayTone = obj.overlayTone;
+  }
+  if (typeof obj.overlayOpacity === 'number' && Number.isFinite(obj.overlayOpacity)) {
+    base.overlayOpacity = Math.max(0, Math.min(90, Math.round(obj.overlayOpacity)));
+  }
+  if (obj.height === 'compact' || obj.height === 'normal' || obj.height === 'tall') {
+    base.height = obj.height;
+  }
+  return base;
+}
+
 function sanitizeRoleThemesInput(
   incoming: unknown,
   existing: PortalBranding['roleThemes'],
@@ -198,6 +246,32 @@ function sanitizeRoleThemesInput(
         cur.bannerBackgroundUrl = bg.slice(0, 500);
       }
     }
+    if (item.bannerFit === 'cover' || item.bannerFit === 'contain') {
+      cur.bannerFit = item.bannerFit;
+    }
+    if (
+      item.bannerPosition === 'center' ||
+      item.bannerPosition === 'top' ||
+      item.bannerPosition === 'bottom' ||
+      item.bannerPosition === 'left' ||
+      item.bannerPosition === 'right'
+    ) {
+      cur.bannerPosition = item.bannerPosition;
+    }
+    if (
+      item.bannerOverlayTone === 'theme' ||
+      item.bannerOverlayTone === 'dark' ||
+      item.bannerOverlayTone === 'light' ||
+      item.bannerOverlayTone === 'none'
+    ) {
+      cur.bannerOverlayTone = item.bannerOverlayTone;
+    }
+    if (typeof item.bannerOverlayOpacity === 'number' && Number.isFinite(item.bannerOverlayOpacity)) {
+      cur.bannerOverlayOpacity = Math.max(0, Math.min(90, Math.round(item.bannerOverlayOpacity)));
+    }
+    if (item.bannerHeight === 'compact' || item.bannerHeight === 'normal' || item.bannerHeight === 'tall') {
+      cur.bannerHeight = item.bannerHeight;
+    }
     result[role] = cur;
   }
   return { value: result };
@@ -213,6 +287,7 @@ function pickPublicBranding(settings: PortalBranding): PortalBranding {
       settings.heroDescription ||
       'Sistem terpadu bergaya E-Learning untuk presensi QR & radius lokasi sekolah, pengajuan izin digital, notifikasi orang tua, pembinaan BK, serta pre-test dan pengumpulan tugas.',
     heroBackgroundUrl: settings.heroBackgroundUrl ?? '',
+    heroBannerStyle: settings.heroBannerStyle,
     footerText: settings.footerText ?? '',
     pageBackgroundColor: settings.pageBackgroundColor || '#F4F6F9',
     primaryColor: settings.primaryColor || '#0F2A4A',
@@ -699,6 +774,7 @@ export function createApiApp(): express.Express {
       heroBgBase64,
       resetHeroBackground,
       useGradientHeroBackground,
+      heroBannerStyle,
       roleThemes,
       roleBannerTarget,
       roleBannerName,
@@ -722,6 +798,7 @@ export function createApiApp(): express.Express {
       heroBgBase64?: string;
       resetHeroBackground?: boolean;
       useGradientHeroBackground?: boolean;
+      heroBannerStyle?: BannerPhotoStyle;
       roleThemes?: PortalBranding['roleThemes'];
       roleBannerTarget?: UserRole;
       roleBannerName?: string;
@@ -819,12 +896,18 @@ export function createApiApp(): express.Express {
     const safeSchoolName = sanitizePlainText(schoolName, 120);
     const safeTerm = sanitizePlainText(academicTerm, 80);
 
+    const nextHeroBannerStyle =
+      heroBannerStyle !== undefined
+        ? sanitizeBannerPhotoStyle(heroBannerStyle, db.settings.heroBannerStyle)
+        : db.settings.heroBannerStyle;
+
     db.settings = {
       ...db.settings,
       portalTitle: safePortalTitle || db.settings.portalTitle,
       heroHeadline: safeHeadline || db.settings.heroHeadline,
       heroDescription: safeDesc || db.settings.heroDescription,
       heroBackgroundUrl: nextHeroBgUrl,
+      heroBannerStyle: nextHeroBannerStyle,
       footerText: safeFooterText,
       pageBackgroundColor: pageBackgroundColor?.trim() || db.settings.pageBackgroundColor || '#F4F6F9',
       schoolName: safeSchoolName || db.settings.schoolName,
@@ -2999,6 +3082,9 @@ export function createApiApp(): express.Express {
       }
       if (typeof s.heroBackgroundUrl === 'string' && !s.heroBackgroundUrl.startsWith('data:')) {
         db.settings.heroBackgroundUrl = s.heroBackgroundUrl.slice(0, 500);
+      }
+      if (s.heroBannerStyle && typeof s.heroBannerStyle === 'object') {
+        db.settings.heroBannerStyle = sanitizeBannerPhotoStyle(s.heroBannerStyle, db.settings.heroBannerStyle);
       }
       if (typeof s.logoUrl === 'string' && !s.logoUrl.startsWith('data:')) {
         db.settings.logoUrl = s.logoUrl.slice(0, 500);

@@ -50,6 +50,7 @@
         "heroHeadline": { "type": "string", "minLength": 1, "maxLength": 200 },
         "heroDescription": { "type": "string", "minLength": 0, "maxLength": 600 },
         "heroBackgroundUrl": { "type": "string", "minLength": 0, "maxLength": 500 },
+        "heroBannerStyleJson": { "type": "string", "minLength": 0, "maxLength": 500 },
         "footerText": { "type": "string", "minLength": 0, "maxLength": 240 },
         "roleThemesJson": { "type": "string", "minLength": 0, "maxLength": 8000 },
         "pageBackgroundColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },

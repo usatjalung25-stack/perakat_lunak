@@ -10,6 +10,19 @@ export type TaskType = 'tugas' | 'pretest';
 
 export type AnnouncementCategory = 'Umum' | 'Penting' | 'Jadwal' | 'Ujian';
 
+export type BannerPhotoFit = 'cover' | 'contain';
+export type BannerPhotoPosition = 'center' | 'top' | 'bottom' | 'left' | 'right';
+export type BannerOverlayTone = 'theme' | 'dark' | 'light' | 'none';
+export type BannerHeightPreset = 'compact' | 'normal' | 'tall';
+
+export interface BannerPhotoStyle {
+  fit?: BannerPhotoFit;
+  position?: BannerPhotoPosition;
+  overlayTone?: BannerOverlayTone;
+  overlayOpacity?: number;
+  height?: BannerHeightPreset;
+}
+
 export interface RolePortalTheme {
   portalLabel: string;
   welcomeTitle: string;
@@ -18,6 +31,11 @@ export interface RolePortalTheme {
   sidebarColor: string;
   pageBackgroundColor: string;
   bannerBackgroundUrl?: string;
+  bannerFit?: BannerPhotoFit;
+  bannerPosition?: BannerPhotoPosition;
+  bannerOverlayTone?: BannerOverlayTone;
+  bannerOverlayOpacity?: number;
+  bannerHeight?: BannerHeightPreset;
 }
 
 export type RoleThemesConfig = Record<UserRole, RolePortalTheme>;
@@ -29,6 +47,7 @@ export interface PortalBranding {
   heroHeadline: string;
   heroDescription?: string;
   heroBackgroundUrl?: string;
+  heroBannerStyle?: BannerPhotoStyle;
   footerText?: string;
   pageBackgroundColor?: string;
   primaryColor: string;

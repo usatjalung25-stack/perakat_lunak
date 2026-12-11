@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -11,7 +11,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { PublicUser } from '../shared/types.ts';
-import { resolveRoleTheme, useBranding } from './BrandContext.tsx';
+import { resolveBannerVisuals, resolveRoleTheme, useBranding } from './BrandContext.tsx';
 
 export function AcademicCrest({
   className = 'w-9 h-9',
@@ -174,12 +174,27 @@ export function PortalShell({
 }: PortalShellProps) {
   const { branding } = useBranding();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [bannerImgFailed, setBannerImgFailed] = useState(false);
   const currentNav = navItems.find((n) => n.id === activeTab);
   const roleTheme = resolveRoleTheme(branding, user.role);
   const effectiveRoleTitle = roleTheme.portalLabel || roleTitle;
   const effectiveFooter = branding.footerText?.trim() || schoolName;
-  const hasBannerImage =
-    Boolean(roleTheme.bannerBackgroundUrl) && roleTheme.bannerBackgroundUrl !== 'none';
+  const rawBannerUrl = roleTheme.bannerBackgroundUrl ?? '';
+  const hasBannerImage = Boolean(rawBannerUrl) && rawBannerUrl !== 'none' && !bannerImgFailed;
+  const bannerVisuals = resolveBannerVisuals({
+    fit: roleTheme.bannerFit,
+    position: roleTheme.bannerPosition,
+    overlayTone: roleTheme.bannerOverlayTone,
+    overlayOpacity: roleTheme.bannerOverlayOpacity,
+    height: roleTheme.bannerHeight,
+    sidebarColor: roleTheme.sidebarColor,
+    primaryColor: roleTheme.primaryColor,
+    hasImage: hasBannerImage,
+  });
+
+  useEffect(() => {
+    setBannerImgFailed(false);
+  }, [rawBannerUrl]);
 
   return (
     <div className="min-h-screen flex bg-[var(--brand-bg,#F4F6F9)] text-slate-900">
@@ -329,46 +344,71 @@ export function PortalShell({
         <main className="flex-1 p-4 sm:p-6 pb-24 lg:pb-8 max-w-6xl w-full mx-auto space-y-5">
           {(roleTheme.welcomeTitle || roleTheme.welcomeSubtitle) && (
             <section
-              className="relative rounded-lg overflow-hidden border border-slate-200 text-white no-print"
+              className={`relative rounded-lg overflow-hidden border border-slate-200 no-print flex ${bannerVisuals.roleMinHeightClass} ${
+                bannerVisuals.isLightText ? 'text-white' : 'text-slate-900'
+              }`}
               style={{
-                background: `linear-gradient(135deg, ${roleTheme.sidebarColor} 0%, ${roleTheme.primaryColor} 100%)`,
+                background: bannerVisuals.containerBackground,
               }}
             >
               {hasBannerImage && (
                 <img
-                  src={roleTheme.bannerBackgroundUrl}
+                  src={rawBannerUrl}
                   alt={roleTheme.welcomeTitle || effectiveRoleTitle}
                   referrerPolicy="no-referrer"
-                  className="absolute inset-0 w-full h-full object-cover"
+                  onError={() => setBannerImgFailed(true)}
+                  className={`absolute inset-0 w-full h-full ${bannerVisuals.objectFitClass}`}
+                  style={{ objectPosition: bannerVisuals.objectPosition }}
                 />
               )}
               <div
-                className={`relative px-5 py-4 flex flex-wrap items-center justify-between gap-4 ${
-                  hasBannerImage
-                    ? 'bg-gradient-to-r from-slate-950/90 via-slate-950/75 to-slate-950/45'
-                    : 'bg-slate-950/15'
-                }`}
+                className="relative w-full px-5 py-4 flex flex-wrap items-end sm:items-center justify-between gap-4"
+                style={{ background: bannerVisuals.overlayBackground }}
               >
                 <div className="min-w-0 max-w-2xl space-y-1">
-                  <div className="text-xs text-amber-300 font-medium">
+                  <div
+                    className={`text-xs font-semibold ${
+                      bannerVisuals.isLightText ? 'text-amber-300' : 'text-slate-700'
+                    }`}
+                  >
                     {schoolName} · {effectiveRoleTitle}
                   </div>
                   {roleTheme.welcomeTitle && (
-                    <h1 className="font-display font-bold text-base sm:text-lg text-white leading-snug">
+                    <h1
+                      className={`font-display font-bold text-base sm:text-xl leading-snug ${
+                        bannerVisuals.isLightText ? 'text-white' : 'text-slate-950'
+                      }`}
+                    >
                       {roleTheme.welcomeTitle}
                     </h1>
                   )}
                   {roleTheme.welcomeSubtitle && (
-                    <p className="text-xs text-slate-200 leading-relaxed">
+                    <p
+                      className={`text-xs leading-relaxed ${
+                        bannerVisuals.isLightText ? 'text-slate-100' : 'text-slate-700'
+                      }`}
+                    >
                       {roleTheme.welcomeSubtitle}
                     </p>
                   )}
                 </div>
-                <div className="hidden sm:block text-right text-xs text-slate-200 shrink-0">
-                  <div className="font-semibold text-white">{academicTerm}</div>
-                  {branding.footerText && (
-                    <div className="text-slate-300 truncate max-w-[200px]">{branding.footerText}</div>
-                  )}
+                <div
+                  className={`text-left sm:text-right text-xs shrink-0 space-y-0.5 ${
+                    bannerVisuals.isLightText ? 'text-slate-200' : 'text-slate-700'
+                  }`}
+                >
+                  <div
+                    className={`font-semibold ${
+                      bannerVisuals.isLightText ? 'text-white' : 'text-slate-950'
+                    }`}
+                  >
+                    Selamat datang, {user.name}
+                  </div>
+                  <div className="font-mono tabular-nums">
+                    {user.role === 'siswa' ? `NISN ${user.nisnOrNip}` : user.nisnOrNip}
+                    {user.className ? ` · Kelas ${user.className}` : ''}
+                  </div>
+                  <div>{academicTerm}</div>
                 </div>
               </div>
             </section>

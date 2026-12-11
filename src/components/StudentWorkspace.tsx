@@ -802,24 +802,6 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
         <>
           {activeTab === 'presensi' && (
             <div className="space-y-6">
-              {/* Classroom Header Banner */}
-              <div className="relative rounded-lg overflow-hidden border border-slate-200 bg-slate-900">
-                <img
-                  src="/src/assets/images/academic_classroom_banner_1796636305887.jpg"
-                  alt="Suasana Ruang Kelas Akademik"
-                  referrerPolicy="no-referrer"
-                  className="w-full h-44 object-cover"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/45 to-transparent p-5 flex flex-col justify-end">
-                  <div className="text-xs text-amber-300 font-medium">
-                    NISN {data.student.nis} · Kelas {data.student.className}
-                  </div>
-                  <h1 className="font-display font-bold text-xl sm:text-2xl text-white">
-                    Selamat Datang, {user.name}
-                  </h1>
-                </div>
-              </div>
-
               {/* 4-column Summary Strip (D.3: Kehadiran, Tugas Belum Dikumpulkan, Izin Aktif, Alpa) */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="bg-white border border-slate-200 rounded-lg p-4">
