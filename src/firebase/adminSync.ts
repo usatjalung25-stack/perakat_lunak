@@ -126,8 +126,15 @@ function buildPortalSettingsDoc(settings: SchoolGeofenceSettings, uid: string) {
   };
 }
 
-export async function ensureAdminMemberRecord(firebaseUser: User): Promise<void> {
-  const uid = toSafeDocId(firebaseUser.uid, 'admin');
+function requireVerifiedAdminUid(firebaseUser: User): string {
+  if (!firebaseUser.emailVerified) {
+    throw new Error('Akun Google belum terverifikasi email sehingga tidak dapat menulis ke Firestore.');
+  }
+  return firebaseUser.uid;
+}
+
+export async function ensureAdminMemberRecord(firebaseUser: User): Promise<string> {
+  const uid = requireVerifiedAdminUid(firebaseUser);
   const docPath = `admins/${uid}`;
   const docRef = doc(db, 'admins', uid);
 
@@ -152,6 +159,7 @@ export async function ensureAdminMemberRecord(firebaseUser: User): Promise<void>
       handleFirestoreError(err, OperationType.CREATE, docPath);
     }
   }
+  return uid;
 }
 
 export function computeAdminSyncFingerprint(data: AdminSyncPayload): string {
@@ -183,12 +191,13 @@ export function computeAdminSyncFingerprint(data: AdminSyncPayload): string {
   });
 }
 
-async function listExistingDocIds(collectionName: string): Promise<Set<string>> {
+async function listExistingDocIds(adminUid: string, collectionName: string): Promise<Set<string>> {
+  const subPath = `admins/${adminUid}/${collectionName}`;
   try {
-    const snap = await getDocs(query(collection(db, collectionName), limit(500)));
+    const snap = await getDocs(query(collection(db, 'admins', adminUid, collectionName), limit(500)));
     return new Set(snap.docs.map((d) => d.id));
   } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, collectionName);
+    handleFirestoreError(err, OperationType.LIST, subPath);
   }
 }
 
@@ -230,8 +239,7 @@ export async function syncAdminDataToFirestore(
   firebaseUser: User,
   data: AdminSyncPayload,
 ): Promise<{ syncedCount: number }> {
-  const uid = toSafeDocId(firebaseUser.uid, 'admin');
-  await ensureAdminMemberRecord(firebaseUser);
+  const uid = await ensureAdminMemberRecord(firebaseUser);
 
   const [
     existingSettings,
@@ -243,33 +251,33 @@ export async function syncAdminDataToFirestore(
     existingTasks,
     existingAttendances,
   ] = await Promise.all([
-    listExistingDocIds('portal_settings'),
-    listExistingDocIds('classes'),
-    listExistingDocIds('teachers'),
-    listExistingDocIds('students'),
-    listExistingDocIds('schedules'),
-    listExistingDocIds('announcements'),
-    listExistingDocIds('tasks'),
-    listExistingDocIds('attendances'),
+    listExistingDocIds(uid, 'portal_settings'),
+    listExistingDocIds(uid, 'classes'),
+    listExistingDocIds(uid, 'teachers'),
+    listExistingDocIds(uid, 'students'),
+    listExistingDocIds(uid, 'schedules'),
+    listExistingDocIds(uid, 'announcements'),
+    listExistingDocIds(uid, 'tasks'),
+    listExistingDocIds(uid, 'attendances'),
   ]);
 
   const ops: SyncOp[] = [];
 
   // 1. Portal settings
   const settingsData = buildPortalSettingsDoc(data.settings, uid);
-  const settingsRef = doc(db, 'portal_settings', 'main');
+  const settingsRef = doc(db, 'admins', uid, 'portal_settings', 'main');
   if (existingSettings.has('main')) {
     const { ownerUid: _omitOwner, ...mutableSettings } = settingsData;
     ops.push({
       kind: 'update',
-      path: 'portal_settings/main',
+      path: `admins/${uid}/portal_settings/main`,
       ref: settingsRef,
       payload: { ...mutableSettings, updatedAt: serverTimestamp() },
     });
   } else {
     ops.push({
       kind: 'set',
-      path: 'portal_settings/main',
+      path: `admins/${uid}/portal_settings/main`,
       ref: settingsRef,
       payload: { ...settingsData, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
     });
@@ -280,17 +288,17 @@ export async function syncAdminDataToFirestore(
   for (const cls of data.classes) {
     const docId = toSafeDocId(cls.id, 'cls');
     desiredClassIds.add(docId);
-    const ref = doc(db, 'classes', docId);
+    const ref = doc(db, 'admins', uid, 'classes', docId);
     const mutable = {
       name: safeText(cls.name, 100, docId),
       homeroomTeacherId: safeText(cls.homeroomTeacherId, 128, ''),
     };
     if (existingClasses.has(docId)) {
-      ops.push({ kind: 'update', path: `classes/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
+      ops.push({ kind: 'update', path: `admins/${uid}/classes/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
     } else {
       ops.push({
         kind: 'set',
-        path: `classes/${docId}`,
+        path: `admins/${uid}/classes/${docId}`,
         ref,
         payload: { id: docId, ...mutable, ownerUid: uid, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
       });
@@ -298,7 +306,7 @@ export async function syncAdminDataToFirestore(
   }
   for (const oldId of existingClasses) {
     if (!desiredClassIds.has(oldId)) {
-      ops.push({ kind: 'delete', path: `classes/${oldId}`, ref: doc(db, 'classes', oldId) });
+      ops.push({ kind: 'delete', path: `admins/${uid}/classes/${oldId}`, ref: doc(db, 'admins', uid, 'classes', oldId) });
     }
   }
 
@@ -307,7 +315,7 @@ export async function syncAdminDataToFirestore(
   for (const t of data.teachers) {
     const docId = toSafeDocId(t.id, 'guru');
     desiredTeacherIds.add(docId);
-    const ref = doc(db, 'teachers', docId);
+    const ref = doc(db, 'admins', uid, 'teachers', docId);
     const mutable = {
       userId: safeText(t.userId, 128, docId),
       nip: safeText(t.nip, 64, docId),
@@ -317,11 +325,11 @@ export async function syncAdminDataToFirestore(
       isPicketOrBk: Boolean(t.isPicketOrBk),
     };
     if (existingTeachers.has(docId)) {
-      ops.push({ kind: 'update', path: `teachers/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
+      ops.push({ kind: 'update', path: `admins/${uid}/teachers/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
     } else {
       ops.push({
         kind: 'set',
-        path: `teachers/${docId}`,
+        path: `admins/${uid}/teachers/${docId}`,
         ref,
         payload: { id: docId, ...mutable, ownerUid: uid, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
       });
@@ -329,7 +337,7 @@ export async function syncAdminDataToFirestore(
   }
   for (const oldId of existingTeachers) {
     if (!desiredTeacherIds.has(oldId)) {
-      ops.push({ kind: 'delete', path: `teachers/${oldId}`, ref: doc(db, 'teachers', oldId) });
+      ops.push({ kind: 'delete', path: `admins/${uid}/teachers/${oldId}`, ref: doc(db, 'admins', uid, 'teachers', oldId) });
     }
   }
 
@@ -338,7 +346,7 @@ export async function syncAdminDataToFirestore(
   for (const st of data.students) {
     const docId = toSafeDocId(st.userId || st.nis, 'stu');
     desiredStudentIds.add(docId);
-    const ref = doc(db, 'students', docId);
+    const ref = doc(db, 'admins', uid, 'students', docId);
     const mutable = {
       nis: safeText(st.nis, 64, docId),
       name: safeText(st.name, 140, st.nis),
@@ -348,11 +356,11 @@ export async function syncAdminDataToFirestore(
       parentUsername: safeText(st.parentUsername ?? '', 80, ''),
     };
     if (existingStudents.has(docId)) {
-      ops.push({ kind: 'update', path: `students/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
+      ops.push({ kind: 'update', path: `admins/${uid}/students/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
     } else {
       ops.push({
         kind: 'set',
-        path: `students/${docId}`,
+        path: `admins/${uid}/students/${docId}`,
         ref,
         payload: { userId: docId, ...mutable, ownerUid: uid, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
       });
@@ -360,7 +368,7 @@ export async function syncAdminDataToFirestore(
   }
   for (const oldId of existingStudents) {
     if (!desiredStudentIds.has(oldId)) {
-      ops.push({ kind: 'delete', path: `students/${oldId}`, ref: doc(db, 'students', oldId) });
+      ops.push({ kind: 'delete', path: `admins/${uid}/students/${oldId}`, ref: doc(db, 'admins', uid, 'students', oldId) });
     }
   }
 
@@ -369,7 +377,7 @@ export async function syncAdminDataToFirestore(
   for (const sc of data.schedules) {
     const docId = toSafeDocId(sc.id, 'sch');
     desiredScheduleIds.add(docId);
-    const ref = doc(db, 'schedules', docId);
+    const ref = doc(db, 'admins', uid, 'schedules', docId);
     const mutable = {
       classId: safeText(sc.classId, 128, 'cls'),
       teacherId: safeText(sc.teacherId, 128, 'guru'),
@@ -379,11 +387,11 @@ export async function syncAdminDataToFirestore(
       room: safeText(sc.room, 100, 'Ruang Kelas'),
     };
     if (existingSchedules.has(docId)) {
-      ops.push({ kind: 'update', path: `schedules/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
+      ops.push({ kind: 'update', path: `admins/${uid}/schedules/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
     } else {
       ops.push({
         kind: 'set',
-        path: `schedules/${docId}`,
+        path: `admins/${uid}/schedules/${docId}`,
         ref,
         payload: { id: docId, ...mutable, ownerUid: uid, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
       });
@@ -391,7 +399,7 @@ export async function syncAdminDataToFirestore(
   }
   for (const oldId of existingSchedules) {
     if (!desiredScheduleIds.has(oldId)) {
-      ops.push({ kind: 'delete', path: `schedules/${oldId}`, ref: doc(db, 'schedules', oldId) });
+      ops.push({ kind: 'delete', path: `admins/${uid}/schedules/${oldId}`, ref: doc(db, 'admins', uid, 'schedules', oldId) });
     }
   }
 
@@ -400,7 +408,7 @@ export async function syncAdminDataToFirestore(
   for (const ann of data.announcements) {
     const docId = toSafeDocId(ann.id, 'ann');
     desiredAnnouncementIds.add(docId);
-    const ref = doc(db, 'announcements', docId);
+    const ref = doc(db, 'admins', uid, 'announcements', docId);
     const mutable = {
       title: safeText(ann.title, 180, 'Pengumuman'),
       content: safeText(ann.content, 2000, '-'),
@@ -409,11 +417,11 @@ export async function syncAdminDataToFirestore(
       authorName: safeText(ann.authorName, 140, 'Admin'),
     };
     if (existingAnnouncements.has(docId)) {
-      ops.push({ kind: 'update', path: `announcements/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
+      ops.push({ kind: 'update', path: `admins/${uid}/announcements/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
     } else {
       ops.push({
         kind: 'set',
-        path: `announcements/${docId}`,
+        path: `admins/${uid}/announcements/${docId}`,
         ref,
         payload: { id: docId, ...mutable, ownerUid: uid, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
       });
@@ -421,7 +429,7 @@ export async function syncAdminDataToFirestore(
   }
   for (const oldId of existingAnnouncements) {
     if (!desiredAnnouncementIds.has(oldId)) {
-      ops.push({ kind: 'delete', path: `announcements/${oldId}`, ref: doc(db, 'announcements', oldId) });
+      ops.push({ kind: 'delete', path: `admins/${uid}/announcements/${oldId}`, ref: doc(db, 'admins', uid, 'announcements', oldId) });
     }
   }
 
@@ -430,7 +438,7 @@ export async function syncAdminDataToFirestore(
   for (const tk of data.tasks) {
     const docId = toSafeDocId(tk.id, 'tsk');
     desiredTaskIds.add(docId);
-    const ref = doc(db, 'tasks', docId);
+    const ref = doc(db, 'admins', uid, 'tasks', docId);
     const boundedQuestions = Array.isArray(tk.questions)
       ? tk.questions.slice(0, 50).map((q, idx) => ({
           id: safeText(q.id, 32, `q${idx + 1}`),
@@ -457,11 +465,11 @@ export async function syncAdminDataToFirestore(
       questions: boundedQuestions,
     };
     if (existingTasks.has(docId)) {
-      ops.push({ kind: 'update', path: `tasks/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
+      ops.push({ kind: 'update', path: `admins/${uid}/tasks/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
     } else {
       ops.push({
         kind: 'set',
-        path: `tasks/${docId}`,
+        path: `admins/${uid}/tasks/${docId}`,
         ref,
         payload: { id: docId, ...mutable, ownerUid: uid, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
       });
@@ -469,7 +477,7 @@ export async function syncAdminDataToFirestore(
   }
   for (const oldId of existingTasks) {
     if (!desiredTaskIds.has(oldId)) {
-      ops.push({ kind: 'delete', path: `tasks/${oldId}`, ref: doc(db, 'tasks', oldId) });
+      ops.push({ kind: 'delete', path: `admins/${uid}/tasks/${oldId}`, ref: doc(db, 'admins', uid, 'tasks', oldId) });
     }
   }
 
@@ -478,7 +486,7 @@ export async function syncAdminDataToFirestore(
   for (const att of data.attendances.slice(0, 250)) {
     const docId = toSafeDocId(att.id, 'att');
     desiredAttendanceIds.add(docId);
-    const ref = doc(db, 'attendances', docId);
+    const ref = doc(db, 'admins', uid, 'attendances', docId);
     const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(att.date)
       ? att.date
       : new Date().toISOString().slice(0, 10);
@@ -496,11 +504,11 @@ export async function syncAdminDataToFirestore(
       editedByAdmin: Boolean(att.editedByAdmin),
     };
     if (existingAttendances.has(docId)) {
-      ops.push({ kind: 'update', path: `attendances/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
+      ops.push({ kind: 'update', path: `admins/${uid}/attendances/${docId}`, ref, payload: { ...mutable, updatedAt: serverTimestamp() } });
     } else {
       ops.push({
         kind: 'set',
-        path: `attendances/${docId}`,
+        path: `admins/${uid}/attendances/${docId}`,
         ref,
         payload: { id: docId, ...mutable, ownerUid: uid, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
       });
@@ -508,7 +516,7 @@ export async function syncAdminDataToFirestore(
   }
   for (const oldId of existingAttendances) {
     if (!desiredAttendanceIds.has(oldId)) {
-      ops.push({ kind: 'delete', path: `attendances/${oldId}`, ref: doc(db, 'attendances', oldId) });
+      ops.push({ kind: 'delete', path: `admins/${uid}/attendances/${oldId}`, ref: doc(db, 'admins', uid, 'attendances', oldId) });
     }
   }
 
@@ -517,11 +525,11 @@ export async function syncAdminDataToFirestore(
 }
 
 export async function loadAdminDataFromFirestore(firebaseUser: User): Promise<CloudRestorePayload> {
-  await ensureAdminMemberRecord(firebaseUser);
+  const uid = await ensureAdminMemberRecord(firebaseUser);
 
   let settings: Partial<SchoolGeofenceSettings> | null = null;
   try {
-    const settingsSnap = await getDoc(doc(db, 'portal_settings', 'main'));
+    const settingsSnap = await getDoc(doc(db, 'admins', uid, 'portal_settings', 'main'));
     if (settingsSnap.exists()) {
       const raw = settingsSnap.data();
       settings = {
@@ -542,15 +550,16 @@ export async function loadAdminDataFromFirestore(firebaseUser: User): Promise<Cl
       };
     }
   } catch (err) {
-    handleFirestoreError(err, OperationType.GET, 'portal_settings/main');
+    handleFirestoreError(err, OperationType.GET, `admins/${uid}/portal_settings/main`);
   }
 
   async function readCol<T>(name: string, mapper: (raw: Record<string, unknown>, id: string) => T): Promise<T[]> {
+    const subPath = `admins/${uid}/${name}`;
     try {
-      const snap = await getDocs(query(collection(db, name), limit(500)));
+      const snap = await getDocs(query(collection(db, 'admins', uid, name), limit(500)));
       return snap.docs.map((d) => mapper(d.data() as Record<string, unknown>, d.id));
     } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, name);
+      handleFirestoreError(err, OperationType.LIST, subPath);
     }
   }
 

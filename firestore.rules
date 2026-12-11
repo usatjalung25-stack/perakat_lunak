@@ -27,15 +27,14 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
-    function isBootstrappedAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'sathyajaya124@gmail.com';
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
     }
 
-    function isAdmin() {
-      return isVerifiedUser() && (
-        isBootstrappedAdmin() ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
+    function isAdminWorkspaceOwner(adminId) {
+      return isOwner(adminId)
+        && exists(/databases/$(database)/documents/admins/$(adminId))
+        && get(/databases/$(database)/documents/admins/$(adminId)).data.ownerUid == request.auth.uid;
     }
 
     function isHexColorStr(val) {
@@ -49,7 +48,8 @@ service cloud.firestore {
         && data.uid == docId
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
-        && isValidId(data.ownerUid);
+        && isValidId(data.ownerUid)
+        && data.ownerUid == docId;
     }
 
     function isValidPortalSettings(data) {
@@ -187,199 +187,199 @@ service cloud.firestore {
 
     // Connectivity probe doc for startup testConnection()
     match /test/{docId} {
-      allow get: if isValidId(docId) && isAdmin();
+      allow get: if isValidId(docId) && isSignedIn();
       allow list, create, update, delete: if false;
     }
 
-    // Admin roster collection
+    // Owner-isolated Admin workspace root & subcollections
     match /admins/{adminId} {
-      allow get: if isValidId(adminId) && (isAdmin() || (isVerifiedUser() && request.auth.uid == adminId));
-      allow list: if isAdmin();
+      allow get: if isValidId(adminId) && isOwner(adminId);
+      allow list: if false;
       allow create: if isValidId(adminId)
+        && isOwner(adminId)
         && isValidAdminMember(incoming(), adminId)
-        && ((isBootstrappedAdmin() && request.auth.uid == adminId) || isAdmin())
         && incoming().ownerUid == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(adminId)
+        && isOwner(adminId)
         && isValidAdminMember(incoming(), adminId)
-        && isAdmin()
         && incoming().ownerUid == existing().ownerUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']);
-      allow delete: if isValidId(adminId) && isAdmin() && adminId != request.auth.uid;
-    }
+      allow delete: if false;
 
-    match /portal_settings/{settingId} {
-      allow get: if isValidId(settingId) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isValidId(settingId)
-        && isValidPortalSettings(incoming())
-        && isAdmin()
-        && incoming().ownerUid == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isValidId(settingId)
-        && isValidPortalSettings(incoming())
-        && isAdmin()
-        && incoming().ownerUid == existing().ownerUid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'schoolName', 'academicTerm', 'portalTitle', 'heroHeadline',
-          'heroDescription', 'heroBackgroundUrl', 'pageBackgroundColor',
-          'primaryColor', 'sidebarColor', 'logoUrl', 'latitude', 'longitude',
-          'radiusMeters', 'strictGeofence', 'updatedBy', 'updatedAt'
-        ]);
-      allow delete: if isValidId(settingId) && isAdmin();
-    }
+      match /portal_settings/{settingId} {
+        allow get: if isValidId(adminId) && isValidId(settingId) && isAdminWorkspaceOwner(adminId);
+        allow list: if isValidId(adminId) && isAdminWorkspaceOwner(adminId);
+        allow create: if isValidId(adminId) && isValidId(settingId)
+          && isValidPortalSettings(incoming())
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(adminId) && isValidId(settingId)
+          && isValidPortalSettings(incoming())
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'schoolName', 'academicTerm', 'portalTitle', 'heroHeadline',
+            'heroDescription', 'heroBackgroundUrl', 'pageBackgroundColor',
+            'primaryColor', 'sidebarColor', 'logoUrl', 'latitude', 'longitude',
+            'radiusMeters', 'strictGeofence', 'updatedBy', 'updatedAt'
+          ]);
+        allow delete: if isValidId(adminId) && isValidId(settingId) && isAdminWorkspaceOwner(adminId);
+      }
 
-    match /classes/{classId} {
-      allow get: if isValidId(classId) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isValidId(classId)
-        && isValidClassroom(incoming(), classId)
-        && isAdmin()
-        && incoming().ownerUid == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isValidId(classId)
-        && isValidClassroom(incoming(), classId)
-        && isAdmin()
-        && incoming().ownerUid == existing().ownerUid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'homeroomTeacherId', 'updatedAt']);
-      allow delete: if isValidId(classId) && isAdmin();
-    }
+      match /classes/{classId} {
+        allow get: if isValidId(adminId) && isValidId(classId) && isAdminWorkspaceOwner(adminId);
+        allow list: if isValidId(adminId) && isAdminWorkspaceOwner(adminId);
+        allow create: if isValidId(adminId) && isValidId(classId)
+          && isValidClassroom(incoming(), classId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(adminId) && isValidId(classId)
+          && isValidClassroom(incoming(), classId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'homeroomTeacherId', 'updatedAt']);
+        allow delete: if isValidId(adminId) && isValidId(classId) && isAdminWorkspaceOwner(adminId);
+      }
 
-    match /teachers/{teacherId} {
-      allow get: if isValidId(teacherId) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isValidId(teacherId)
-        && isValidTeacher(incoming(), teacherId)
-        && isAdmin()
-        && incoming().ownerUid == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isValidId(teacherId)
-        && isValidTeacher(incoming(), teacherId)
-        && isAdmin()
-        && incoming().ownerUid == existing().ownerUid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'userId', 'nip', 'name', 'subRole', 'isHomeroom', 'isPicketOrBk', 'updatedAt'
-        ]);
-      allow delete: if isValidId(teacherId) && isAdmin();
-    }
+      match /teachers/{teacherId} {
+        allow get: if isValidId(adminId) && isValidId(teacherId) && isAdminWorkspaceOwner(adminId);
+        allow list: if isValidId(adminId) && isAdminWorkspaceOwner(adminId);
+        allow create: if isValidId(adminId) && isValidId(teacherId)
+          && isValidTeacher(incoming(), teacherId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(adminId) && isValidId(teacherId)
+          && isValidTeacher(incoming(), teacherId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'userId', 'nip', 'name', 'subRole', 'isHomeroom', 'isPicketOrBk', 'updatedAt'
+          ]);
+        allow delete: if isValidId(adminId) && isValidId(teacherId) && isAdminWorkspaceOwner(adminId);
+      }
 
-    match /students/{studentId} {
-      allow get: if isValidId(studentId) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isValidId(studentId)
-        && isValidStudent(incoming(), studentId)
-        && isAdmin()
-        && incoming().ownerUid == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isValidId(studentId)
-        && isValidStudent(incoming(), studentId)
-        && isAdmin()
-        && incoming().ownerUid == existing().ownerUid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'nis', 'name', 'classId', 'className', 'parentName', 'parentUsername', 'updatedAt'
-        ]);
-      allow delete: if isValidId(studentId) && isAdmin();
-    }
+      match /students/{studentId} {
+        allow get: if isValidId(adminId) && isValidId(studentId) && isAdminWorkspaceOwner(adminId);
+        allow list: if isValidId(adminId) && isAdminWorkspaceOwner(adminId);
+        allow create: if isValidId(adminId) && isValidId(studentId)
+          && isValidStudent(incoming(), studentId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(adminId) && isValidId(studentId)
+          && isValidStudent(incoming(), studentId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'nis', 'name', 'classId', 'className', 'parentName', 'parentUsername', 'updatedAt'
+          ]);
+        allow delete: if isValidId(adminId) && isValidId(studentId) && isAdminWorkspaceOwner(adminId);
+      }
 
-    match /schedules/{scheduleId} {
-      allow get: if isValidId(scheduleId) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isValidId(scheduleId)
-        && isValidSchedule(incoming(), scheduleId)
-        && isAdmin()
-        && incoming().ownerUid == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isValidId(scheduleId)
-        && isValidSchedule(incoming(), scheduleId)
-        && isAdmin()
-        && incoming().ownerUid == existing().ownerUid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'classId', 'teacherId', 'subject', 'dayOfWeek', 'timeSlot', 'room', 'updatedAt'
-        ]);
-      allow delete: if isValidId(scheduleId) && isAdmin();
-    }
+      match /schedules/{scheduleId} {
+        allow get: if isValidId(adminId) && isValidId(scheduleId) && isAdminWorkspaceOwner(adminId);
+        allow list: if isValidId(adminId) && isAdminWorkspaceOwner(adminId);
+        allow create: if isValidId(adminId) && isValidId(scheduleId)
+          && isValidSchedule(incoming(), scheduleId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(adminId) && isValidId(scheduleId)
+          && isValidSchedule(incoming(), scheduleId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'classId', 'teacherId', 'subject', 'dayOfWeek', 'timeSlot', 'room', 'updatedAt'
+          ]);
+        allow delete: if isValidId(adminId) && isValidId(scheduleId) && isAdminWorkspaceOwner(adminId);
+      }
 
-    match /announcements/{announcementId} {
-      allow get: if isValidId(announcementId) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isValidId(announcementId)
-        && isValidAnnouncement(incoming(), announcementId)
-        && isAdmin()
-        && incoming().ownerUid == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isValidId(announcementId)
-        && isValidAnnouncement(incoming(), announcementId)
-        && isAdmin()
-        && incoming().ownerUid == existing().ownerUid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'title', 'content', 'category', 'classId', 'authorName', 'updatedAt'
-        ]);
-      allow delete: if isValidId(announcementId) && isAdmin();
-    }
+      match /announcements/{announcementId} {
+        allow get: if isValidId(adminId) && isValidId(announcementId) && isAdminWorkspaceOwner(adminId);
+        allow list: if isValidId(adminId) && isAdminWorkspaceOwner(adminId);
+        allow create: if isValidId(adminId) && isValidId(announcementId)
+          && isValidAnnouncement(incoming(), announcementId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(adminId) && isValidId(announcementId)
+          && isValidAnnouncement(incoming(), announcementId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'content', 'category', 'classId', 'authorName', 'updatedAt'
+          ]);
+        allow delete: if isValidId(adminId) && isValidId(announcementId) && isAdminWorkspaceOwner(adminId);
+      }
 
-    match /tasks/{taskId} {
-      allow get: if isValidId(taskId) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isValidId(taskId)
-        && isValidLearningTask(incoming(), taskId)
-        && isAdmin()
-        && incoming().ownerUid == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isValidId(taskId)
-        && isValidLearningTask(incoming(), taskId)
-        && isAdmin()
-        && incoming().ownerUid == existing().ownerUid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'type', 'title', 'subject', 'classId', 'description', 'deadline',
-          'durationMinutes', 'createdByName', 'createdByRole', 'questionCount', 'questions', 'updatedAt'
-        ]);
-      allow delete: if isValidId(taskId) && isAdmin();
-    }
+      match /tasks/{taskId} {
+        allow get: if isValidId(adminId) && isValidId(taskId) && isAdminWorkspaceOwner(adminId);
+        allow list: if isValidId(adminId) && isAdminWorkspaceOwner(adminId);
+        allow create: if isValidId(adminId) && isValidId(taskId)
+          && isValidLearningTask(incoming(), taskId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(adminId) && isValidId(taskId)
+          && isValidLearningTask(incoming(), taskId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'type', 'title', 'subject', 'classId', 'description', 'deadline',
+            'durationMinutes', 'createdByName', 'createdByRole', 'questionCount', 'questions', 'updatedAt'
+          ]);
+        allow delete: if isValidId(adminId) && isValidId(taskId) && isAdminWorkspaceOwner(adminId);
+      }
 
-    match /attendances/{attendanceId} {
-      allow get: if isValidId(attendanceId) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isValidId(attendanceId)
-        && isValidAttendanceEntry(incoming(), attendanceId)
-        && isAdmin()
-        && incoming().ownerUid == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isValidId(attendanceId)
-        && isValidAttendanceEntry(incoming(), attendanceId)
-        && isAdmin()
-        && incoming().ownerUid == existing().ownerUid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'nis', 'scheduleId', 'date', 'status', 'recordedBy', 'recordedAt',
-          'note', 'verificationMethod', 'editedByAdmin', 'updatedAt'
-        ]);
-      allow delete: if isValidId(attendanceId) && isAdmin();
+      match /attendances/{attendanceId} {
+        allow get: if isValidId(adminId) && isValidId(attendanceId) && isAdminWorkspaceOwner(adminId);
+        allow list: if isValidId(adminId) && isAdminWorkspaceOwner(adminId);
+        allow create: if isValidId(adminId) && isValidId(attendanceId)
+          && isValidAttendanceEntry(incoming(), attendanceId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(adminId) && isValidId(attendanceId)
+          && isValidAttendanceEntry(incoming(), attendanceId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'nis', 'scheduleId', 'date', 'status', 'recordedBy', 'recordedAt',
+            'note', 'verificationMethod', 'editedByAdmin', 'updatedAt'
+          ]);
+        allow delete: if isValidId(adminId) && isValidId(attendanceId) && isAdminWorkspaceOwner(adminId);
+      }
     }
   }
 }

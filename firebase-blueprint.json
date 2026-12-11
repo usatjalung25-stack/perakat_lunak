@@ -268,37 +268,37 @@
   "firestore": {
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminMember" },
-      "description": "Authorized admin accounts for Firestore access control."
+      "description": "Authorized admin workspace root document keyed by Firebase Auth UID."
     },
-    "/portal_settings/{settingId}": {
+    "/admins/{adminId}/portal_settings/{settingId}": {
       "schema": { "$ref": "#/entities/PortalSettings" },
       "description": "Global school configuration, theme, and geofence settings saved by Admin."
     },
-    "/classes/{classId}": {
+    "/admins/{adminId}/classes/{classId}": {
       "schema": { "$ref": "#/entities/Classroom" },
       "description": "Master classroom list managed by Admin."
     },
-    "/teachers/{teacherId}": {
+    "/admins/{adminId}/teachers/{teacherId}": {
       "schema": { "$ref": "#/entities/Teacher" },
       "description": "Master teacher directory managed by Admin."
     },
-    "/students/{studentId}": {
+    "/admins/{adminId}/students/{studentId}": {
       "schema": { "$ref": "#/entities/Student" },
       "description": "Master student and parent linkage records managed by Admin."
     },
-    "/schedules/{scheduleId}": {
+    "/admins/{adminId}/schedules/{scheduleId}": {
       "schema": { "$ref": "#/entities/Schedule" },
       "description": "Master class schedules managed by Admin."
     },
-    "/announcements/{announcementId}": {
+    "/admins/{adminId}/announcements/{announcementId}": {
       "schema": { "$ref": "#/entities/Announcement" },
       "description": "School and class announcements saved by Admin."
     },
-    "/tasks/{taskId}": {
+    "/admins/{adminId}/tasks/{taskId}": {
       "schema": { "$ref": "#/entities/LearningTask" },
       "description": "Assignments and pre-tests managed by Admin and Teachers."
     },
-    "/attendances/{attendanceId}": {
+    "/admins/{adminId}/attendances/{attendanceId}": {
       "schema": { "$ref": "#/entities/AttendanceEntry" },
       "description": "Attendance logs recorded or adjusted by Admin."
     }
