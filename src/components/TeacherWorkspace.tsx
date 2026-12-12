@@ -29,8 +29,8 @@ import {
   writeStoredTab,
 } from '../api/client.ts';
 import {
-  canTeacherEditAttendance,
-  formatLocalYmd,
+  canTeacherEditAttendanceInSchoolTz,
+  formatSchoolYmd,
   type ClassRecapRow,
 } from '../shared/domain.ts';
 import type {
@@ -132,7 +132,7 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
 
   // Attendance taking state
   const [selectedScheduleId, setSelectedScheduleId] = useState('');
-  const [attendanceDate, setAttendanceDate] = useState(formatLocalYmd());
+  const [attendanceDate, setAttendanceDate] = useState(() => formatSchoolYmd());
   const [statusMap, setStatusMap] = useState<Record<string, AttendanceStatus>>({});
   const [hasUnsavedAttDraft, setHasUnsavedAttDraft] = useState(false);
   const [savingAttendance, setSavingAttendance] = useState(false);
@@ -797,13 +797,13 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
                   </div>
                 </div>
 
-                {!canTeacherEditAttendance(attendanceDate) && (
+                {!canTeacherEditAttendanceInSchoolTz(attendanceDate) && (
                   <div className="p-3 rounded bg-amber-50 border border-amber-200 text-xs text-amber-900">
                     Tanggal yang dipilih bukan hari ini. Sesuai aturan sekolah, guru hanya dapat mengoreksi presensi pada hari yang sama hingga pukul 23:59.
                   </div>
                 )}
 
-                {activeSchedule && canTeacherEditAttendance(attendanceDate) && (
+                {activeSchedule && canTeacherEditAttendanceInSchoolTz(attendanceDate) && (
                   <TeacherQrPanel
                     scheduleId={activeSchedule.id}
                     subject={activeSchedule.subject}
@@ -882,7 +882,7 @@ export function TeacherWorkspace({ user, onLogout }: TeacherWorkspaceProps) {
                 </div>
                 <button
                   type="button"
-                  disabled={savingAttendance || !canTeacherEditAttendance(attendanceDate)}
+                  disabled={savingAttendance || !canTeacherEditAttendanceInSchoolTz(attendanceDate)}
                   onClick={handleSaveAttendance}
                   className="inline-flex items-center gap-2 px-5 py-2.5 bg-[var(--brand-primary,#0F2A4A)] hover:opacity-90 text-white text-sm font-semibold rounded-md disabled:opacity-50"
                 >

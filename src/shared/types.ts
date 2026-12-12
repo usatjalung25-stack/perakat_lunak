@@ -260,8 +260,14 @@ export interface PasswordResetRequest {
   resolvedAt?: string;
 }
 
+export interface BrandingAssetBlob {
+  mimeType: string;
+  base64: string;
+}
+
 export interface SchoolDatabase {
   settings: SchoolGeofenceSettings;
+  brandingAssets?: Record<string, BrandingAssetBlob>;
   users: UserAccount[];
   classes: Classroom[];
   students: StudentRecord[];

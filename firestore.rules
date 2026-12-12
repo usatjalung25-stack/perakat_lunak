@@ -188,6 +188,35 @@ service cloud.firestore {
         && isValidId(data.ownerUid);
     }
 
+    function isValidPortalUser(data, docId) {
+      return data.keys().hasAll(['id', 'username', 'nisnOrNip', 'name', 'role', 'passwordHash', 'active', 'ownerUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'username', 'nisnOrNip', 'name', 'role', 'subRole', 'passwordHash', 'active', 'ownerUid', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.id == docId
+        && data.username is string && data.username.size() >= 1 && data.username.size() <= 80
+        && data.nisnOrNip is string && data.nisnOrNip.size() >= 1 && data.nisnOrNip.size() <= 80
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && data.role in ['admin', 'guru', 'siswa', 'orang_tua']
+        && (!('subRole' in data) || (data.subRole is string && data.subRole.size() <= 160))
+        && data.passwordHash is string && data.passwordHash.size() >= 10 && data.passwordHash.size() <= 256
+        && data.passwordHash.matches('^[0-9a-fA-F]{32}:[0-9a-fA-F]{128}$')
+        && data.active is bool
+        && isValidId(data.ownerUid);
+    }
+
+    function isValidParentLink(data, docId) {
+      return data.keys().hasAll(['id', 'userId', 'childNisList', 'ownerUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'phone', 'childNisList', 'ownerUid', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.id == docId
+        && isValidId(data.userId)
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 40))
+        && data.childNisList is list
+        && data.childNisList.size() <= 20
+        && (data.childNisList.size() == 0 || data.childNisList[0] is string)
+        && isValidId(data.ownerUid);
+    }
+
     // Connectivity probe doc for startup testConnection()
     match /test/{docId} {
       allow get: if isValidId(docId) && isSignedIn();
@@ -236,6 +265,48 @@ service cloud.firestore {
             'updatedBy', 'updatedAt'
           ]);
         allow delete: if isValidId(adminId) && isValidId(settingId) && isAdminWorkspaceOwner(adminId);
+      }
+
+      match /portal_users/{portalUserId} {
+        allow get: if isValidId(adminId) && isValidId(portalUserId) && isAdminWorkspaceOwner(adminId);
+        allow list: if isValidId(adminId) && isAdminWorkspaceOwner(adminId);
+        allow create: if isValidId(adminId) && isValidId(portalUserId)
+          && isValidPortalUser(incoming(), portalUserId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(adminId) && isValidId(portalUserId)
+          && isValidPortalUser(incoming(), portalUserId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'username', 'nisnOrNip', 'name', 'role', 'subRole', 'passwordHash', 'active', 'updatedAt'
+          ]);
+        allow delete: if isValidId(adminId) && isValidId(portalUserId) && isAdminWorkspaceOwner(adminId);
+      }
+
+      match /parents/{parentId} {
+        allow get: if isValidId(adminId) && isValidId(parentId) && isAdminWorkspaceOwner(adminId);
+        allow list: if isValidId(adminId) && isAdminWorkspaceOwner(adminId);
+        allow create: if isValidId(adminId) && isValidId(parentId)
+          && isValidParentLink(incoming(), parentId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(adminId) && isValidId(parentId)
+          && isValidParentLink(incoming(), parentId)
+          && isAdminWorkspaceOwner(adminId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'userId', 'phone', 'childNisList', 'updatedAt'
+          ]);
+        allow delete: if isValidId(adminId) && isValidId(parentId) && isAdminWorkspaceOwner(adminId);
       }
 
       match /classes/{classId} {

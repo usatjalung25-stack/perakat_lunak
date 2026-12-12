@@ -859,3 +859,606 @@ test('Multiple created teachers and students can log in concurrently by code, sp
   }
 });
 
+test('Multi-role appearance customization, portable JSON database export/restore with brandingAssets, and student update sanitization', async () => {
+  const prevDataDir = process.env.SIAKAD_DATA_DIR;
+  const prevUrl = process.env.KV_REST_API_URL;
+  const prevToken = process.env.KV_REST_API_TOKEN;
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'siakad-branding-backup-test-'));
+
+  delete process.env.KV_REST_API_URL;
+  delete process.env.KV_REST_API_TOKEN;
+  process.env.SIAKAD_DATA_DIR = tempDir;
+  resetStoreCacheForTests();
+
+  const app = createApiApp();
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const admRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'ADmin28', password: '281099' }),
+    });
+    const { token: adminToken } = (await admRes.json()) as { token: string };
+    const adminHdr = { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` };
+
+    const logoBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>');
+    const guruBannerBytes = Buffer.from('fake-guru-png-bytes');
+    const siswaBannerBytes = Buffer.from('fake-siswa-png-bytes');
+
+    const appUpdateRes = await fetch(`${baseUrl}/api/admin/settings/appearance`, {
+      method: 'PUT',
+      headers: adminHdr,
+      body: JSON.stringify({
+        portalTitle: 'Portal SMA Nusantara',
+        schoolName: 'SMA Nusantara',
+        heroHeadline: 'Selamat Datang',
+        heroDescription: '',
+        primaryColor: '#1D4ED8',
+        sidebarColor: '#111827',
+        logoName: 'crest.svg',
+        logoBase64: `data:image/svg+xml;base64,${logoBytes.toString('base64')}`,
+        roleThemes: {
+          guru: { portalLabel: 'Portal Pendidik', primaryColor: '#047857' },
+          siswa: { portalLabel: 'Portal Pelajar', primaryColor: '#7C3AED' },
+          orang_tua: { portalLabel: 'Portal Wali Murid', bannerBackgroundUrl: 'none' },
+          admin: { portalLabel: 'Portal Tata Kelola' },
+        },
+        roleBannerUploads: {
+          guru: { name: 'guru-bg.png', base64: `data:image/png;base64,${guruBannerBytes.toString('base64')}` },
+          siswa: { name: 'siswa-bg.png', base64: `data:image/png;base64,${siswaBannerBytes.toString('base64')}` },
+        },
+      }),
+    });
+    assert.equal(appUpdateRes.status, 200);
+    const appJson = (await appUpdateRes.json()) as {
+      branding: {
+        portalTitle: string;
+        heroDescription: string;
+        logoUrl: string;
+        roleThemes?: Record<string, { bannerBackgroundUrl?: string; primaryColor?: string }>;
+      };
+    };
+    assert.equal(appJson.branding.portalTitle, 'Portal SMA Nusantara');
+    assert.equal(appJson.branding.heroDescription, '');
+    assert.ok(appJson.branding.logoUrl.startsWith('/api/public/logo/'));
+    assert.ok(appJson.branding.roleThemes?.guru?.bannerBackgroundUrl?.startsWith('/api/public/background/'));
+    assert.ok(appJson.branding.roleThemes?.siswa?.bannerBackgroundUrl?.startsWith('/api/public/background/'));
+    assert.equal(appJson.branding.roleThemes?.orang_tua?.bannerBackgroundUrl, 'none');
+
+    // Create class & student, then test sanitized PUT /api/admin/students/:nis
+    const clsRes = await fetch(`${baseUrl}/api/admin/classes`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({ name: 'X IPA 1' }),
+    });
+    const { classroom } = (await clsRes.json()) as { classroom: { id: string } };
+
+    await fetch(`${baseUrl}/api/admin/students`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({
+        nis: '20268801',
+        name: 'Dina Awal',
+        classId: classroom.id,
+        password: 'password123',
+        parentName: 'Bapak Dina',
+        parentUsername: 'wali.dina',
+        parentPassword: 'password123',
+      }),
+    });
+
+    const editStuRes = await fetch(`${baseUrl}/api/admin/students/20268801`, {
+      method: 'PUT',
+      headers: adminHdr,
+      body: JSON.stringify({
+        name: '<img src=x onerror=alert(1)>Dina Kartika',
+        classId: classroom.id,
+        parentName: '<script>x()</script>Ibu Kartika',
+      }),
+    });
+    assert.equal(editStuRes.status, 200);
+
+    // Export complete portable JSON database
+    const backupRes = await fetch(`${baseUrl}/api/admin/backup`, { headers: adminHdr });
+    assert.equal(backupRes.status, 200);
+    const backupJson = (await backupRes.json()) as {
+      brandingAssets?: Record<string, { mimeType: string; base64: string }>;
+      users: Array<{ nisnOrNip: string; name: string }>;
+    };
+    assert.ok(backupJson.brandingAssets && Object.keys(backupJson.brandingAssets).length >= 3);
+    const editedStudentUser = backupJson.users.find((u) => u.nisnOrNip === '20268801');
+    assert.equal(editedStudentUser?.name, 'Dina Kartika');
+
+    // Simulate switching to a brand-new server/container where uploads dir is empty
+    const uploadsDir = path.join(tempDir, 'uploads');
+    fs.rmSync(uploadsDir, { recursive: true, force: true });
+
+    // Overwrite settings to defaults first, then restore from JSON backup
+    await fetch(`${baseUrl}/api/admin/settings/appearance`, {
+      method: 'PUT',
+      headers: adminHdr,
+      body: JSON.stringify({ portalTitle: 'Sementara', resetLogo: true }),
+    });
+
+    const restoreRes = await fetch(`${baseUrl}/api/admin/backup/restore`, {
+      method: 'POST',
+      headers: adminHdr,
+      body: JSON.stringify({ backup: backupJson }),
+    });
+    assert.equal(restoreRes.status, 200);
+    const restoreJson = (await restoreRes.json()) as {
+      ok: boolean;
+      branding: { portalTitle: string; logoUrl: string; roleThemes?: Record<string, { bannerBackgroundUrl?: string }> };
+    };
+    assert.equal(restoreJson.ok, true);
+    assert.equal(restoreJson.branding.portalTitle, 'Portal SMA Nusantara');
+
+    // Logo & role banners must still resolve cleanly from embedded brandingAssets!
+    const pubLogoRes = await fetch(`${baseUrl}${restoreJson.branding.logoUrl}`);
+    assert.equal(pubLogoRes.status, 200);
+    assert.equal(await pubLogoRes.text(), logoBytes.toString());
+
+    const guruBgUrl = restoreJson.branding.roleThemes?.guru?.bannerBackgroundUrl ?? '';
+    const pubGuruBgRes = await fetch(`${baseUrl}${guruBgUrl}`);
+    assert.equal(pubGuruBgRes.status, 200);
+    assert.deepEqual(Buffer.from(await pubGuruBgRes.arrayBuffer()), guruBannerBytes);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    resetStoreCacheForTests();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+    if (prevUrl !== undefined) process.env.KV_REST_API_URL = prevUrl;
+    if (prevToken !== undefined) process.env.KV_REST_API_TOKEN = prevToken;
+    if (prevDataDir === undefined) delete process.env.SIAKAD_DATA_DIR;
+    else process.env.SIAKAD_DATA_DIR = prevDataDir;
+  }
+});
+
+test('Full laptop JSON database restore onto a fresh empty server preserves all appearance assets and enables error-free login for Admin, Guru, Siswa, and Orang Tua', async () => {
+  const prevDataDir = process.env.SIAKAD_DATA_DIR;
+  const prevUrl = process.env.KV_REST_API_URL;
+  const prevToken = process.env.KV_REST_API_TOKEN;
+  const sourceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'siakad-laptop-src-'));
+  const targetDir = fs.mkdtempSync(path.join(os.tmpdir(), 'siakad-laptop-dst-'));
+
+  delete process.env.KV_REST_API_URL;
+  delete process.env.KV_REST_API_TOKEN;
+
+  // Phase 1: Configure full appearance, logo, hero, role banners, class, teacher, schedule, student & parent on Server A
+  process.env.SIAKAD_DATA_DIR = sourceDir;
+  resetStoreCacheForTests();
+  const appA = createApiApp();
+  const serverA = appA.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => serverA.once('listening', resolve));
+  const baseUrlA = `http://127.0.0.1:${(serverA.address() as AddressInfo).port}`;
+
+  let exportedBackupText = '';
+  const logoBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><rect width="12" height="12"/></svg>');
+  const heroBytes = Buffer.from('custom-hero-background-bytes');
+  const guruBannerBytes = Buffer.from('custom-guru-banner-bytes');
+  const ortuBannerBytes = Buffer.from('custom-ortu-banner-bytes');
+
+  try {
+    const admLoginA = await fetch(`${baseUrlA}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'ADmin28', password: '281099' }),
+    });
+    const { token: tokenA } = (await admLoginA.json()) as { token: string };
+    const hdrA = { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` };
+
+    const appSaveA = await fetch(`${baseUrlA}/api/admin/settings/appearance`, {
+      method: 'PUT',
+      headers: hdrA,
+      body: JSON.stringify({
+        schoolName: 'SMK Negeri Harapan Bangsa',
+        portalTitle: 'Portal Harapan Bangsa',
+        heroHeadline: 'Selamat Datang di Portal Sekolah',
+        heroDescription: 'Terhubung langsung ke database.',
+        primaryColor: '#1E40AF',
+        sidebarColor: '#0F172A',
+        pageBackgroundColor: '#F8FAFC',
+        logoName: 'logo-sekolah.svg',
+        logoBase64: `data:image/svg+xml;base64,${logoBytes.toString('base64')}`,
+        heroBgName: 'hero-kampus.png',
+        heroBgBase64: `data:image/png;base64,${heroBytes.toString('base64')}`,
+        roleThemes: {
+          guru: { portalLabel: 'Portal Pendidik', primaryColor: '#047857', sidebarColor: '#064E3B' },
+          siswa: { portalLabel: 'Portal Pelajar', primaryColor: '#4338CA' },
+          orang_tua: { portalLabel: 'Portal Wali Murid', primaryColor: '#6D28D9' },
+          admin: { portalLabel: 'Kendali Admin', primaryColor: '#B91C1C' },
+        },
+        roleBannerUploads: {
+          guru: { name: 'guru-banner.png', base64: `data:image/png;base64,${guruBannerBytes.toString('base64')}` },
+          orang_tua: { name: 'ortu-banner.png', base64: `data:image/png;base64,${ortuBannerBytes.toString('base64')}` },
+        },
+      }),
+    });
+    assert.equal(appSaveA.status, 200);
+
+    const clsRes = await fetch(`${baseUrlA}/api/admin/classes`, {
+      method: 'POST',
+      headers: hdrA,
+      body: JSON.stringify({ name: 'X-1' }),
+    });
+    const { classroom } = (await clsRes.json()) as { classroom: { id: string } };
+
+    const tchRes = await fetch(`${baseUrlA}/api/admin/teachers`, {
+      method: 'POST',
+      headers: hdrA,
+      body: JSON.stringify({
+        nip: '19950101',
+        name: 'Pak Budi, S.Pd.',
+        password: 'gurupass',
+        isHomeroom: true,
+        isPicketOrBk: true,
+      }),
+    });
+    const { teacher } = (await tchRes.json()) as { teacher: { id: string } };
+
+    const schRes = await fetch(`${baseUrlA}/api/admin/schedules`, {
+      method: 'POST',
+      headers: hdrA,
+      body: JSON.stringify({
+        classId: classroom.id,
+        teacherId: teacher.id,
+        subject: 'Matematika',
+        dayOfWeek: 'Senin',
+        timeSlot: '07:30 - 09:00',
+        room: 'Ruang 101',
+      }),
+    });
+    assert.equal(schRes.status, 200);
+
+    const stuRes = await fetch(`${baseUrlA}/api/admin/students`, {
+      method: 'POST',
+      headers: hdrA,
+      body: JSON.stringify({
+        nis: '2026001',
+        name: 'Andi Pratama',
+        classId: classroom.id,
+        password: 'siswapass',
+        parentName: 'Ibu Sari',
+        parentUsername: 'ortu.andi',
+        parentPassword: 'ortupass',
+      }),
+    });
+    assert.equal(stuRes.status, 200);
+
+    const backupRes = await fetch(`${baseUrlA}/api/admin/backup`, { headers: hdrA });
+    assert.equal(backupRes.status, 200);
+    exportedBackupText = await backupRes.text();
+  } finally {
+    await new Promise<void>((resolve) => serverA.close(() => resolve()));
+    resetStoreCacheForTests();
+  }
+
+  // Phase 2: Boot Server B on brand-new empty directory, import JSON file, and test all 4 roles + appearance
+  process.env.SIAKAD_DATA_DIR = targetDir;
+  resetStoreCacheForTests();
+  const appB = createApiApp();
+  const serverB = appB.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => serverB.once('listening', resolve));
+  const baseUrlB = `http://127.0.0.1:${(serverB.address() as AddressInfo).port}`;
+
+  try {
+    const admLoginB = await fetch(`${baseUrlB}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'ADmin28', password: '281099' }),
+    });
+    const { token: tokenB } = (await admLoginB.json()) as { token: string };
+
+    const importedObj = JSON.parse(exportedBackupText) as Record<string, unknown>;
+    const restoreRes = await fetch(`${baseUrlB}/api/admin/backup/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenB}` },
+      body: JSON.stringify({ backup: importedObj }),
+    });
+    assert.equal(restoreRes.status, 200);
+    const restoreJson = (await restoreRes.json()) as {
+      ok: boolean;
+      token?: string;
+      counts: { classes: number; teachers: number; students: number; parents: number; schedules: number };
+      branding: {
+        schoolName: string;
+        portalTitle: string;
+        primaryColor: string;
+        logoUrl: string;
+        heroBackgroundUrl: string;
+        roleThemes?: Record<string, { portalLabel?: string; primaryColor?: string; bannerBackgroundUrl?: string }>;
+      };
+    };
+    assert.equal(restoreJson.ok, true);
+    assert.ok(restoreJson.token);
+    assert.equal(restoreJson.counts.classes, 1);
+    assert.equal(restoreJson.counts.teachers, 1);
+    assert.equal(restoreJson.counts.students, 1);
+    assert.equal(restoreJson.counts.parents, 1);
+    assert.equal(restoreJson.counts.schedules, 1);
+
+    // Branding matches imported DB 100%
+    const pubBrandRes = await fetch(`${baseUrlB}/api/branding`);
+    assert.equal(pubBrandRes.status, 200);
+    const { branding } = (await pubBrandRes.json()) as typeof restoreJson;
+    assert.equal(branding.schoolName, 'SMK Negeri Harapan Bangsa');
+    assert.equal(branding.portalTitle, 'Portal Harapan Bangsa');
+    assert.equal(branding.primaryColor, '#1E40AF');
+    assert.equal(branding.roleThemes?.guru?.portalLabel, 'Portal Pendidik');
+    assert.equal(branding.roleThemes?.guru?.primaryColor, '#047857');
+    assert.equal(branding.roleThemes?.orang_tua?.portalLabel, 'Portal Wali Murid');
+    assert.equal(branding.roleThemes?.admin?.primaryColor, '#B91C1C');
+
+    // Logo, hero background, and per-role banners all serve exact binary bytes from restored DB
+    const logoFetch = await fetch(`${baseUrlB}${branding.logoUrl}`);
+    assert.equal(logoFetch.status, 200);
+    assert.equal(await logoFetch.text(), logoBytes.toString('utf8'));
+
+    const heroFetch = await fetch(`${baseUrlB}${branding.heroBackgroundUrl}`);
+    assert.equal(heroFetch.status, 200);
+    assert.deepEqual(Buffer.from(await heroFetch.arrayBuffer()), heroBytes);
+
+    const guruFetch = await fetch(`${baseUrlB}${branding.roleThemes!.guru!.bannerBackgroundUrl!}`);
+    assert.equal(guruFetch.status, 200);
+    assert.deepEqual(Buffer.from(await guruFetch.arrayBuffer()), guruBannerBytes);
+
+    const ortuFetch = await fetch(`${baseUrlB}${branding.roleThemes!.orang_tua!.bannerBackgroundUrl!}`);
+    assert.equal(ortuFetch.status, 200);
+    assert.deepEqual(Buffer.from(await ortuFetch.arrayBuffer()), ortuBannerBytes);
+
+    // All 4 roles log in cleanly without error and read restored classes, schedules & student-parent links
+    const [admReLogin, guruLogin, siswaLogin, ortuLogin] = await Promise.all([
+      fetch(`${baseUrlB}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: 'ADmin28', password: '281099' }),
+      }),
+      fetch(`${baseUrlB}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: '19950101', password: 'gurupass' }),
+      }),
+      fetch(`${baseUrlB}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: '2026001', password: 'siswapass' }),
+      }),
+      fetch(`${baseUrlB}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: 'ortu.andi', password: 'ortupass' }),
+      }),
+    ]);
+
+    assert.equal(admReLogin.status, 200);
+    assert.equal(guruLogin.status, 200);
+    assert.equal(siswaLogin.status, 200);
+    assert.equal(ortuLogin.status, 200);
+
+    const guruAuth = (await guruLogin.json()) as { token: string };
+    const siswaAuth = (await siswaLogin.json()) as { token: string };
+    const ortuAuth = (await ortuLogin.json()) as { token: string };
+
+    const [guruDashRes, siswaDashRes, ortuDashRes] = await Promise.all([
+      fetch(`${baseUrlB}/api/teacher/dashboard`, { headers: { Authorization: `Bearer ${guruAuth.token}` } }),
+      fetch(`${baseUrlB}/api/student/dashboard`, { headers: { Authorization: `Bearer ${siswaAuth.token}` } }),
+      fetch(`${baseUrlB}/api/parent/dashboard`, { headers: { Authorization: `Bearer ${ortuAuth.token}` } }),
+    ]);
+
+    assert.equal(guruDashRes.status, 200);
+    assert.equal(siswaDashRes.status, 200);
+    assert.equal(ortuDashRes.status, 200);
+
+    const guruDash = (await guruDashRes.json()) as { schedules: Array<{ subject: string }>; classes: Array<{ name: string }> };
+    const siswaDash = (await siswaDashRes.json()) as { schedules: Array<{ subject: string }>; student: { className: string } };
+    const ortuDash = (await ortuDashRes.json()) as { children: Array<{ name: string; className: string }> };
+
+    assert.ok(guruDash.schedules.some((s) => s.subject === 'Matematika'));
+    assert.ok(guruDash.classes.some((c) => c.name === 'X-1'));
+    assert.equal(siswaDash.student.className, 'X-1');
+    assert.ok(siswaDash.schedules.some((s) => s.subject === 'Matematika'));
+    assert.equal(ortuDash.children[0]?.name, 'Andi Pratama');
+    assert.equal(ortuDash.children[0]?.className, 'X-1');
+  } finally {
+    await new Promise<void>((resolve) => serverB.close(() => resolve()));
+    resetStoreCacheForTests();
+    fs.rmSync(sourceDir, { recursive: true, force: true });
+    fs.rmSync(targetDir, { recursive: true, force: true });
+    if (prevUrl !== undefined) process.env.KV_REST_API_URL = prevUrl;
+    if (prevToken !== undefined) process.env.KV_REST_API_TOKEN = prevToken;
+    if (prevDataDir === undefined) delete process.env.SIAKAD_DATA_DIR;
+    else process.env.SIAKAD_DATA_DIR = prevDataDir;
+  }
+});
+
+test('E2E: Admin Firestore sync preserves custom credentials, parent links, and clears failed login locks across devices', async () => {
+  const prevDataDir = process.env.SIAKAD_DATA_DIR;
+  const prevUrl = process.env.KV_REST_API_URL;
+  const prevToken = process.env.KV_REST_API_TOKEN;
+  delete process.env.KV_REST_API_URL;
+  delete process.env.KV_REST_API_TOKEN;
+
+  const sourceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'siakad-sync-src-'));
+  const targetDir = fs.mkdtempSync(path.join(os.tmpdir(), 'siakad-sync-dst-'));
+  let cloudBundlePayload: Record<string, unknown> = {};
+
+  // 1. Source server: Admin creates class, teacher, student (25541), and parent with custom passwords
+  process.env.SIAKAD_DATA_DIR = sourceDir;
+  resetStoreCacheForTests();
+  const appA = createApiApp();
+  const serverA = appA.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => serverA.once('listening', resolve));
+  const addrA = serverA.address() as AddressInfo;
+  const baseUrlA = `http://127.0.0.1:${addrA.port}`;
+
+  try {
+    const loginA = await fetch(`${baseUrlA}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'ADmin28', password: '281099' }),
+    });
+    const { token: tokenA } = (await loginA.json()) as { token: string };
+
+    const clsRes = await fetch(`${baseUrlA}/api/admin/classes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+      body: JSON.stringify({ name: 'XI-A' }),
+    });
+    const { classroom } = (await clsRes.json()) as { classroom: { id: string } };
+
+    const tRes = await fetch(`${baseUrlA}/api/admin/teachers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+      body: JSON.stringify({
+        nip: '19970505',
+        name: 'Guru Matematika',
+        password: 'SandiGuruRahasia99',
+        isHomeroom: true,
+        isPicketOrBk: false,
+      }),
+    });
+    assert.equal(tRes.status, 200);
+
+    const sRes = await fetch(`${baseUrlA}/api/admin/students`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+      body: JSON.stringify({
+        nis: '25541',
+        name: 'CELSI',
+        classId: classroom.id,
+        password: 'CelsiCustomPass77',
+        parentName: 'Ibu Celsi',
+        parentUsername: 'wali.celsi',
+        parentPassword: 'OrtuCustomPass88',
+      }),
+    });
+    assert.equal(sRes.status, 200);
+
+    const [dashRes, bundleRes] = await Promise.all([
+      fetch(`${baseUrlA}/api/admin/dashboard`, { headers: { Authorization: `Bearer ${tokenA}` } }),
+      fetch(`${baseUrlA}/api/admin/cloud-bundle`, { headers: { Authorization: `Bearer ${tokenA}` } }),
+    ]);
+    assert.equal(dashRes.status, 200);
+    assert.equal(bundleRes.status, 200);
+    const dash = (await dashRes.json()) as {
+      settings: Record<string, unknown>;
+      classes: unknown[];
+      teachers: unknown[];
+      students: unknown[];
+      schedules: unknown[];
+      announcements: unknown[];
+      tasks: unknown[];
+      attendances: unknown[];
+    };
+    const bundle = (await bundleRes.json()) as { users: unknown[]; parents: unknown[] };
+    cloudBundlePayload = {
+      settings: dash.settings,
+      users: bundle.users,
+      parents: bundle.parents,
+      classes: dash.classes,
+      teachers: dash.teachers,
+      students: dash.students,
+      schedules: dash.schedules,
+      announcements: dash.announcements,
+      tasks: dash.tasks,
+      attendances: dash.attendances,
+    };
+  } finally {
+    await new Promise<void>((resolve) => serverA.close(() => resolve()));
+  }
+
+  // 2. Fresh target server: simulate someone hitting login lock BEFORE sync, then Admin runs sync-firestore
+  process.env.SIAKAD_DATA_DIR = targetDir;
+  resetStoreCacheForTests();
+  const appB = createApiApp();
+  const serverB = appB.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => serverB.once('listening', resolve));
+  const addrB = serverB.address() as AddressInfo;
+  const baseUrlB = `http://127.0.0.1:${addrB.port}`;
+
+  try {
+    // Trigger 8 failed attempts for '25541' before sync to confirm sync clears login lock
+    for (let i = 0; i < 8; i += 1) {
+      await fetch(`${baseUrlB}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: '25541', password: 'wrong' }),
+      });
+    }
+    const lockedRes = await fetch(`${baseUrlB}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: '25541', password: 'CelsiCustomPass77' }),
+    });
+    assert.equal(lockedRes.status, 429);
+
+    const loginB = await fetch(`${baseUrlB}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'ADmin28', password: '281099' }),
+    });
+    const { token: tokenB } = (await loginB.json()) as { token: string };
+
+    const syncRes = await fetch(`${baseUrlB}/api/admin/sync-firestore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenB}` },
+      body: JSON.stringify(cloudBundlePayload),
+    });
+    assert.equal(syncRes.status, 200);
+
+    // Now Guru, Siswa (25541), and Orang Tua (wali.celsi) all log in with their CUSTOM passwords immediately
+    const [guruLogin, siswaLogin, ortuLogin] = await Promise.all([
+      fetch(`${baseUrlB}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: '19970505', password: 'SandiGuruRahasia99' }),
+      }),
+      fetch(`${baseUrlB}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: '25541', password: 'CelsiCustomPass77' }),
+      }),
+      fetch(`${baseUrlB}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: 'wali.celsi', password: 'OrtuCustomPass88' }),
+      }),
+    ]);
+
+    assert.equal(guruLogin.status, 200);
+    assert.equal(siswaLogin.status, 200);
+    assert.equal(ortuLogin.status, 200);
+
+    const guruAuth = (await guruLogin.json()) as { token: string };
+    const siswaAuth = (await siswaLogin.json()) as { token: string };
+    const ortuAuth = (await ortuLogin.json()) as { token: string };
+
+    const [guruDash, siswaDash, ortuDash] = await Promise.all([
+      fetch(`${baseUrlB}/api/teacher/dashboard`, { headers: { Authorization: `Bearer ${guruAuth.token}` } }),
+      fetch(`${baseUrlB}/api/student/dashboard`, { headers: { Authorization: `Bearer ${siswaAuth.token}` } }),
+      fetch(`${baseUrlB}/api/parent/dashboard`, { headers: { Authorization: `Bearer ${ortuAuth.token}` } }),
+    ]);
+
+    assert.equal(guruDash.status, 200);
+    assert.equal(siswaDash.status, 200);
+    assert.equal(ortuDash.status, 200);
+
+    const ortuJson = (await ortuDash.json()) as { children: Array<{ nis: string; name: string }> };
+    assert.equal(ortuJson.children[0]?.nis, '25541');
+    assert.equal(ortuJson.children[0]?.name, 'CELSI');
+  } finally {
+    await new Promise<void>((resolve) => serverB.close(() => resolve()));
+    resetStoreCacheForTests();
+    fs.rmSync(sourceDir, { recursive: true, force: true });
+    fs.rmSync(targetDir, { recursive: true, force: true });
+    if (prevUrl !== undefined) process.env.KV_REST_API_URL = prevUrl;
+    if (prevToken !== undefined) process.env.KV_REST_API_TOKEN = prevToken;
+    if (prevDataDir === undefined) delete process.env.SIAKAD_DATA_DIR;
+    else process.env.SIAKAD_DATA_DIR = prevDataDir;
+  }
+});
+
+

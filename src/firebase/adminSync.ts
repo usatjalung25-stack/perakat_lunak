@@ -17,10 +17,15 @@ import type {
   BannerPhotoStyle,
   Classroom,
   LearningTask,
+  ParentRecord,
   ScheduleItem,
   SchoolGeofenceSettings,
+  UserAccount,
 } from '../shared/types.ts';
 import { db, handleFirestoreError, OperationType } from './client.ts';
+
+export type PortalUserSyncInput = UserAccount;
+export type ParentSyncInput = ParentRecord;
 
 export interface AdminSyncTeacherInput {
   id: string;
@@ -44,6 +49,8 @@ export interface AdminSyncStudentInput {
 
 export interface AdminSyncPayload {
   settings: SchoolGeofenceSettings;
+  users?: PortalUserSyncInput[];
+  parents?: ParentSyncInput[];
   classes: Classroom[];
   teachers: AdminSyncTeacherInput[];
   students: AdminSyncStudentInput[];
@@ -55,6 +62,8 @@ export interface AdminSyncPayload {
 
 export interface CloudRestorePayload {
   settings: Partial<SchoolGeofenceSettings> | null;
+  users: PortalUserSyncInput[];
+  parents: ParentSyncInput[];
   classes: Classroom[];
   teachers: AdminSyncTeacherInput[];
   students: AdminSyncStudentInput[];
@@ -94,6 +103,25 @@ function safeAssetUrl(raw: unknown): string {
   return str.slice(0, 500);
 }
 
+function buildCompactRoleThemesJson(roleThemes: SchoolGeofenceSettings['roleThemes']): string {
+  const raw = roleThemes ?? {};
+  const direct = JSON.stringify(raw);
+  if (direct.length <= 8000) return direct;
+
+  // Compact each role's subtitle cleanly before serializing so JSON remains 100% valid
+  const trimmed: Record<string, Record<string, unknown>> = {};
+  for (const [role, theme] of Object.entries(raw)) {
+    if (!theme || typeof theme !== 'object') continue;
+    trimmed[role] = {
+      ...theme,
+      welcomeSubtitle:
+        typeof theme.welcomeSubtitle === 'string' ? theme.welcomeSubtitle.slice(0, 240) : '',
+    };
+  }
+  const compacted = JSON.stringify(trimmed);
+  return compacted.length <= 8000 ? compacted : '{}';
+}
+
 function buildPortalSettingsDoc(settings: SchoolGeofenceSettings, uid: string) {
   const lat = Number.isFinite(settings.latitude)
     ? Math.max(-90, Math.min(90, settings.latitude))
@@ -114,7 +142,7 @@ function buildPortalSettingsDoc(settings: SchoolGeofenceSettings, uid: string) {
     heroBackgroundUrl: safeAssetUrl(settings.heroBackgroundUrl),
     heroBannerStyleJson: JSON.stringify(settings.heroBannerStyle ?? {}).slice(0, 500),
     footerText: safeText(settings.footerText, 240, ''),
-    roleThemesJson: JSON.stringify(settings.roleThemes ?? {}).slice(0, 8000),
+    roleThemesJson: buildCompactRoleThemesJson(settings.roleThemes),
     pageBackgroundColor: isHexColor(settings.pageBackgroundColor ?? '')
       ? (settings.pageBackgroundColor as string).trim()
       : '#F4F6F9',
@@ -188,6 +216,17 @@ export function computeAdminSyncFingerprint(data: AdminSyncPayload): string {
       radiusMeters: settings.radiusMeters,
       strictGeofence: settings.strictGeofence,
     },
+    u: (data.users ?? []).map((u) => ({
+      id: u.id,
+      username: u.username,
+      nisnOrNip: u.nisnOrNip,
+      name: u.name,
+      role: u.role,
+      subRole: u.subRole ?? '',
+      passwordHash: u.passwordHash,
+      active: u.active,
+    })),
+    p: data.parents ?? [],
     c: data.classes,
     t: data.teachers,
     st: data.students,
@@ -250,6 +289,8 @@ export async function syncAdminDataToFirestore(
 
   const [
     existingSettings,
+    existingPortalUsers,
+    existingParents,
     existingClasses,
     existingTeachers,
     existingStudents,
@@ -259,6 +300,8 @@ export async function syncAdminDataToFirestore(
     existingAttendances,
   ] = await Promise.all([
     listExistingDocIds(uid, 'portal_settings'),
+    listExistingDocIds(uid, 'portal_users'),
+    listExistingDocIds(uid, 'parents'),
     listExistingDocIds(uid, 'classes'),
     listExistingDocIds(uid, 'teachers'),
     listExistingDocIds(uid, 'students'),
@@ -288,6 +331,104 @@ export async function syncAdminDataToFirestore(
       ref: settingsRef,
       payload: { ...settingsData, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
     });
+  }
+
+  // 1b. Portal Users (with salted scrypt passwordHash so all accounts log in cleanly across devices)
+  const HASH_RE = /^[0-9a-fA-F]{32}:[0-9a-fA-F]{128}$/;
+  const desiredUserIds = new Set<string>();
+  for (const usr of data.users ?? []) {
+    if (!usr || !HASH_RE.test(String(usr.passwordHash ?? ''))) continue;
+    const docId = toSafeDocId(usr.id, 'usr');
+    desiredUserIds.add(docId);
+    const ref = doc(db, 'admins', uid, 'portal_users', docId);
+    const safeRole =
+      usr.role === 'admin' || usr.role === 'guru' || usr.role === 'siswa' || usr.role === 'orang_tua'
+        ? usr.role
+        : 'siswa';
+    const mutable = {
+      username: safeText(usr.username, 80, docId),
+      nisnOrNip: safeText(usr.nisnOrNip, 80, safeText(usr.username, 80, docId)),
+      name: safeText(usr.name, 140, safeText(usr.username, 80, docId)),
+      role: safeRole,
+      subRole: safeText(usr.subRole ?? '', 160),
+      passwordHash: String(usr.passwordHash).trim(),
+      active: usr.active !== false,
+    };
+    if (existingPortalUsers.has(docId)) {
+      ops.push({
+        kind: 'update',
+        path: `admins/${uid}/portal_users/${docId}`,
+        ref,
+        payload: { ...mutable, updatedAt: serverTimestamp() },
+      });
+    } else {
+      ops.push({
+        kind: 'set',
+        path: `admins/${uid}/portal_users/${docId}`,
+        ref,
+        payload: {
+          id: docId,
+          ...mutable,
+          ownerUid: uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+  }
+  for (const oldId of existingPortalUsers) {
+    if (!desiredUserIds.has(oldId)) {
+      ops.push({
+        kind: 'delete',
+        path: `admins/${uid}/portal_users/${oldId}`,
+        ref: doc(db, 'admins', uid, 'portal_users', oldId),
+      });
+    }
+  }
+
+  // 1c. Parents
+  const desiredParentIds = new Set<string>();
+  for (const par of data.parents ?? []) {
+    const docId = toSafeDocId(par.id, 'par');
+    desiredParentIds.add(docId);
+    const ref = doc(db, 'admins', uid, 'parents', docId);
+    const mutable = {
+      userId: toSafeDocId(par.userId, 'usr'),
+      phone: safeText(par.phone ?? '', 40),
+      childNisList: Array.isArray(par.childNisList)
+        ? par.childNisList.map((n) => safeText(n, 64)).filter(Boolean).slice(0, 20)
+        : [],
+    };
+    if (existingParents.has(docId)) {
+      ops.push({
+        kind: 'update',
+        path: `admins/${uid}/parents/${docId}`,
+        ref,
+        payload: { ...mutable, updatedAt: serverTimestamp() },
+      });
+    } else {
+      ops.push({
+        kind: 'set',
+        path: `admins/${uid}/parents/${docId}`,
+        ref,
+        payload: {
+          id: docId,
+          ...mutable,
+          ownerUid: uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+  }
+  for (const oldId of existingParents) {
+    if (!desiredParentIds.has(oldId)) {
+      ops.push({
+        kind: 'delete',
+        path: `admins/${uid}/parents/${oldId}`,
+        ref: doc(db, 'admins', uid, 'parents', oldId),
+      });
+    }
   }
 
   // 2. Classes
@@ -595,80 +736,105 @@ export async function loadAdminDataFromFirestore(firebaseUser: User): Promise<Cl
     }
   }
 
-  const [classes, teachers, students, schedules, announcements, tasks, attendances] = await Promise.all([
-    readCol<Classroom>('classes', (r, id) => ({
-      id: String(r.id ?? id),
-      name: String(r.name ?? ''),
-      homeroomTeacherId: String(r.homeroomTeacherId ?? ''),
-    })),
-    readCol<AdminSyncTeacherInput>('teachers', (r, id) => ({
-      id: String(r.id ?? id),
-      userId: String(r.userId ?? ''),
-      nip: String(r.nip ?? ''),
-      name: String(r.name ?? ''),
-      subRole: String(r.subRole ?? ''),
-      isHomeroom: Boolean(r.isHomeroom),
-      isPicketOrBk: Boolean(r.isPicketOrBk),
-    })),
-    readCol<AdminSyncStudentInput>('students', (r, id) => ({
-      nis: String(r.nis ?? ''),
-      userId: String(r.userId ?? id),
-      classId: String(r.classId ?? ''),
-      name: String(r.name ?? ''),
-      className: String(r.className ?? ''),
-      parentName: String(r.parentName ?? ''),
-      parentUsername: typeof r.parentUsername === 'string' ? r.parentUsername : '',
-    })),
-    readCol<ScheduleItem>('schedules', (r, id) => ({
-      id: String(r.id ?? id),
-      classId: String(r.classId ?? ''),
-      teacherId: String(r.teacherId ?? ''),
-      subject: String(r.subject ?? ''),
-      dayOfWeek: String(r.dayOfWeek ?? 'Senin'),
-      timeSlot: String(r.timeSlot ?? '07:30 - 09:00'),
-      room: String(r.room ?? 'Ruang Kelas'),
-    })),
-    readCol<AnnouncementItem>('announcements', (r, id) => ({
-      id: String(r.id ?? id),
-      title: String(r.title ?? ''),
-      content: String(r.content ?? ''),
-      category: (r.category as AnnouncementItem['category']) ?? 'Umum',
-      classId: String(r.classId ?? 'ALL'),
-      authorUserId: String(r.ownerUid ?? 'u-admin'),
-      authorName: String(r.authorName ?? 'Admin'),
-      createdAt: new Date().toISOString(),
-    })),
-    readCol<LearningTask>('tasks', (r, id) => ({
-      id: String(r.id ?? id),
-      type: r.type === 'pretest' ? 'pretest' : 'tugas',
-      title: String(r.title ?? ''),
-      subject: String(r.subject ?? ''),
-      classId: String(r.classId ?? 'ALL'),
-      description: String(r.description ?? ''),
-      deadline: String(r.deadline ?? ''),
-      durationMinutes: typeof r.durationMinutes === 'number' ? r.durationMinutes : undefined,
-      createdByUserId: String(r.ownerUid ?? 'u-admin'),
-      createdByName: String(r.createdByName ?? 'Admin'),
-      createdByRole: (r.createdByRole as LearningTask['createdByRole']) ?? 'admin',
-      questions: Array.isArray(r.questions) ? (r.questions as LearningTask['questions']) : undefined,
-      createdAt: new Date().toISOString(),
-    })),
-    readCol<AttendanceRecord>('attendances', (r, id) => ({
-      id: String(r.id ?? id),
-      nis: String(r.nis ?? ''),
-      scheduleId: String(r.scheduleId ?? ''),
-      date: String(r.date ?? ''),
-      status: (r.status as AttendanceRecord['status']) ?? 'Hadir',
-      recordedBy: String(r.recordedBy ?? 'Admin'),
-      recordedAt: String(r.recordedAt ?? new Date().toISOString()),
-      note: typeof r.note === 'string' ? r.note : undefined,
-      verificationMethod: (r.verificationMethod as AttendanceRecord['verificationMethod']) ?? 'admin',
-      editedByAdmin: Boolean(r.editedByAdmin),
-    })),
-  ]);
+  const [users, parents, classes, teachers, students, schedules, announcements, tasks, attendances] =
+    await Promise.all([
+      readCol<PortalUserSyncInput>('portal_users', (r, id) => ({
+        id: String(r.id ?? id),
+        username: String(r.username ?? ''),
+        nisnOrNip: String(r.nisnOrNip ?? r.username ?? ''),
+        name: String(r.name ?? r.username ?? ''),
+        role:
+          r.role === 'admin' || r.role === 'guru' || r.role === 'siswa' || r.role === 'orang_tua'
+            ? r.role
+            : 'siswa',
+        subRole: typeof r.subRole === 'string' && r.subRole ? r.subRole : undefined,
+        passwordHash: String(r.passwordHash ?? ''),
+        active: r.active !== false,
+        createdAt: new Date().toISOString(),
+      })),
+      readCol<ParentSyncInput>('parents', (r, id) => ({
+        id: String(r.id ?? id),
+        userId: String(r.userId ?? ''),
+        phone: String(r.phone ?? '-'),
+        childNisList: Array.isArray(r.childNisList)
+          ? r.childNisList.map((n) => String(n)).filter(Boolean)
+          : [],
+      })),
+      readCol<Classroom>('classes', (r, id) => ({
+        id: String(r.id ?? id),
+        name: String(r.name ?? ''),
+        homeroomTeacherId: String(r.homeroomTeacherId ?? ''),
+      })),
+      readCol<AdminSyncTeacherInput>('teachers', (r, id) => ({
+        id: String(r.id ?? id),
+        userId: String(r.userId ?? ''),
+        nip: String(r.nip ?? ''),
+        name: String(r.name ?? ''),
+        subRole: String(r.subRole ?? ''),
+        isHomeroom: Boolean(r.isHomeroom),
+        isPicketOrBk: Boolean(r.isPicketOrBk),
+      })),
+      readCol<AdminSyncStudentInput>('students', (r, id) => ({
+        nis: String(r.nis ?? ''),
+        userId: String(r.userId ?? id),
+        classId: String(r.classId ?? ''),
+        name: String(r.name ?? ''),
+        className: String(r.className ?? ''),
+        parentName: String(r.parentName ?? ''),
+        parentUsername: typeof r.parentUsername === 'string' ? r.parentUsername : '',
+      })),
+      readCol<ScheduleItem>('schedules', (r, id) => ({
+        id: String(r.id ?? id),
+        classId: String(r.classId ?? ''),
+        teacherId: String(r.teacherId ?? ''),
+        subject: String(r.subject ?? ''),
+        dayOfWeek: String(r.dayOfWeek ?? 'Senin'),
+        timeSlot: String(r.timeSlot ?? '07:30 - 09:00'),
+        room: String(r.room ?? 'Ruang Kelas'),
+      })),
+      readCol<AnnouncementItem>('announcements', (r, id) => ({
+        id: String(r.id ?? id),
+        title: String(r.title ?? ''),
+        content: String(r.content ?? ''),
+        category: (r.category as AnnouncementItem['category']) ?? 'Umum',
+        classId: String(r.classId ?? 'ALL'),
+        authorUserId: String(r.ownerUid ?? 'u-admin'),
+        authorName: String(r.authorName ?? 'Admin'),
+        createdAt: new Date().toISOString(),
+      })),
+      readCol<LearningTask>('tasks', (r, id) => ({
+        id: String(r.id ?? id),
+        type: r.type === 'pretest' ? 'pretest' : 'tugas',
+        title: String(r.title ?? ''),
+        subject: String(r.subject ?? ''),
+        classId: String(r.classId ?? 'ALL'),
+        description: String(r.description ?? ''),
+        deadline: String(r.deadline ?? ''),
+        durationMinutes: typeof r.durationMinutes === 'number' ? r.durationMinutes : undefined,
+        createdByUserId: String(r.ownerUid ?? 'u-admin'),
+        createdByName: String(r.createdByName ?? 'Admin'),
+        createdByRole: (r.createdByRole as LearningTask['createdByRole']) ?? 'admin',
+        questions: Array.isArray(r.questions) ? (r.questions as LearningTask['questions']) : undefined,
+        createdAt: new Date().toISOString(),
+      })),
+      readCol<AttendanceRecord>('attendances', (r, id) => ({
+        id: String(r.id ?? id),
+        nis: String(r.nis ?? ''),
+        scheduleId: String(r.scheduleId ?? ''),
+        date: String(r.date ?? ''),
+        status: (r.status as AttendanceRecord['status']) ?? 'Hadir',
+        recordedBy: String(r.recordedBy ?? 'Admin'),
+        recordedAt: String(r.recordedAt ?? new Date().toISOString()),
+        note: typeof r.note === 'string' ? r.note : undefined,
+        verificationMethod: (r.verificationMethod as AttendanceRecord['verificationMethod']) ?? 'admin',
+        editedByAdmin: Boolean(r.editedByAdmin),
+      })),
+    ]);
 
   return {
     settings,
+    users,
+    parents,
     classes,
     teachers,
     students,

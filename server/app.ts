@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import {
   clearSessionCookie,
   hashPassword,
+  isValidPasswordHash,
   LoginRateLimiter,
   parseCookieValue,
   requireAuth,
@@ -24,7 +25,10 @@ import {
   inferMimeFromFilename,
   isServerlessRuntime,
   normalizeDb,
+  pruneUnusedBrandingAssets,
   readSafeUploadBufferAsync,
+  reconcileAuthUsers,
+  restoreBrandingAssetsToUploadsAsync,
   saveDbAsync,
   saveSafeUploadFileAsync,
   setQrSessionAsync,
@@ -39,7 +43,7 @@ import {
   computeClassRecap,
   computeStudentAttendanceSummary,
   countMonthlyAlpa,
-  formatLocalYmd,
+  formatSchoolYmd,
   generateRandomAccessCode,
   gradePretest,
   isAssignmentLate,
@@ -82,20 +86,7 @@ function getSchoolTimeZone(): string {
 }
 
 function getSchoolTodayYmd(now: Date = new Date()): string {
-  const tz = getSchoolTimeZone();
-  if (tz) {
-    try {
-      return new Intl.DateTimeFormat('en-CA', {
-        timeZone: tz,
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-      }).format(now);
-    } catch {
-      // Fallback to local calendar date if invalid timezone string
-    }
-  }
-  return formatLocalYmd(now);
+  return formatSchoolYmd(now, getSchoolTimeZone());
 }
 
 function findParentsForStudent(db: SchoolDatabase, student: StudentRecord): ParentRecord[] {
@@ -284,8 +275,9 @@ function pickPublicBranding(settings: PortalBranding): PortalBranding {
     portalTitle: settings.portalTitle || 'SIAKAD E-Learning',
     heroHeadline: settings.heroHeadline || 'Portal Presensi, Perizinan & Pembelajaran Digital',
     heroDescription:
-      settings.heroDescription ||
-      'Sistem terpadu bergaya E-Learning untuk presensi QR & radius lokasi sekolah, pengajuan izin digital, notifikasi orang tua, pembinaan BK, serta pre-test dan pengumpulan tugas.',
+      settings.heroDescription !== undefined
+        ? settings.heroDescription
+        : 'Sistem terpadu bergaya E-Learning untuk presensi QR & radius lokasi sekolah, pengajuan izin digital, notifikasi orang tua, pembinaan BK, serta pre-test dan pengumpulan tugas.',
     heroBackgroundUrl: settings.heroBackgroundUrl ?? '',
     heroBannerStyle: settings.heroBannerStyle,
     footerText: settings.footerText ?? '',
@@ -309,7 +301,7 @@ export function createApiApp(): express.Express {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '16mb' }));
+  app.use(express.json({ limit: '32mb' }));
 
   // Baseline security headers (preserve iframe embed compatibility for AI Studio Preview)
   app.use((req, res, next) => {
@@ -363,13 +355,18 @@ export function createApiApp(): express.Express {
       res.status(403).json({ error: 'Akses ditolak: berkas bukan logo portal aktif.' });
       return;
     }
-    const buf = await readSafeUploadBufferAsync(requested);
+    let buf = await readSafeUploadBufferAsync(requested);
+    const embedded = db.brandingAssets?.[requested];
+    if (!buf && embedded?.base64) {
+      buf = Buffer.from(embedded.base64, 'base64');
+    }
     if (!buf) {
       res.status(404).json({ error: 'Logo tidak ditemukan.' });
       return;
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Type', inferMimeFromFilename(requested));
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+    res.setHeader('Content-Type', embedded?.mimeType || inferMimeFromFilename(requested));
     res.send(buf);
   }));
 
@@ -388,13 +385,18 @@ export function createApiApp(): express.Express {
       res.status(403).json({ error: 'Akses ditolak: berkas bukan latar belakang portal aktif.' });
       return;
     }
-    const buf = await readSafeUploadBufferAsync(requested);
+    let buf = await readSafeUploadBufferAsync(requested);
+    const embedded = db.brandingAssets?.[requested];
+    if (!buf && embedded?.base64) {
+      buf = Buffer.from(embedded.base64, 'base64');
+    }
     if (!buf) {
       res.status(404).json({ error: 'Gambar latar belakang tidak ditemukan.' });
       return;
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Type', inferMimeFromFilename(requested));
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+    res.setHeader('Content-Type', embedded?.mimeType || inferMimeFromFilename(requested));
     res.send(buf);
   }));
 
@@ -779,6 +781,7 @@ export function createApiApp(): express.Express {
       roleBannerTarget,
       roleBannerName,
       roleBannerBase64,
+      roleBannerUploads,
       resetRoleBanner,
       useGradientRoleBanner,
     } = req.body as {
@@ -803,6 +806,7 @@ export function createApiApp(): express.Express {
       roleBannerTarget?: UserRole;
       roleBannerName?: string;
       roleBannerBase64?: string;
+      roleBannerUploads?: Partial<Record<UserRole, { name?: string; base64?: string }>>;
       resetRoleBanner?: boolean;
       useGradientRoleBanner?: boolean;
     };
@@ -829,6 +833,7 @@ export function createApiApp(): express.Express {
       return;
     }
     const nextRoleThemes = parsedRoleThemes.value;
+    const nextBrandingAssets = { ...(db.brandingAssets ?? {}) };
 
     if (roleBannerTarget && ALL_PORTAL_ROLES.includes(roleBannerTarget)) {
       const targetObj = { ...(nextRoleThemes[roleBannerTarget] ?? {}) };
@@ -844,12 +849,48 @@ export function createApiApp(): express.Express {
         try {
           const savedRoleBg = await saveSafeUploadFileAsync(roleBannerName, roleBannerBase64);
           targetObj.bannerBackgroundUrl = `/api/public/background/${savedRoleBg.storedFileName}`;
+          nextBrandingAssets[savedRoleBg.storedFileName] = {
+            mimeType: savedRoleBg.mimeType,
+            base64: savedRoleBg.base64,
+          };
         } catch (err) {
           res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menyimpan latar banner peran.' });
           return;
         }
       }
       nextRoleThemes[roleBannerTarget] = targetObj;
+    }
+
+    if (roleBannerUploads && typeof roleBannerUploads === 'object' && !Array.isArray(roleBannerUploads)) {
+      const savedByPayload = new Map<string, string>();
+      for (const role of ALL_PORTAL_ROLES) {
+        const entry = roleBannerUploads[role];
+        if (!entry || !entry.name || !entry.base64) continue;
+        if (!/\.(png|jpe?g|webp|svg)$/i.test(entry.name)) {
+          res.status(400).json({ error: `Gambar latar banner ${role} harus berformat PNG, JPG, WEBP, atau SVG.` });
+          return;
+        }
+        const payloadKey = `${entry.name}::${entry.base64.length}::${entry.base64.slice(0, 64)}`;
+        let publicUrl = savedByPayload.get(payloadKey);
+        if (!publicUrl) {
+          try {
+            const savedRoleBg = await saveSafeUploadFileAsync(entry.name, entry.base64);
+            publicUrl = `/api/public/background/${savedRoleBg.storedFileName}`;
+            nextBrandingAssets[savedRoleBg.storedFileName] = {
+              mimeType: savedRoleBg.mimeType,
+              base64: savedRoleBg.base64,
+            };
+            savedByPayload.set(payloadKey, publicUrl);
+          } catch (err) {
+            res.status(400).json({ error: err instanceof Error ? err.message : `Gagal menyimpan latar banner ${role}.` });
+            return;
+          }
+        }
+        nextRoleThemes[role] = {
+          ...(nextRoleThemes[role] ?? {}),
+          bannerBackgroundUrl: publicUrl,
+        };
+      }
     }
 
     let nextLogoUrl = db.settings.logoUrl ?? '';
@@ -863,6 +904,10 @@ export function createApiApp(): express.Express {
       try {
         const saved = await saveSafeUploadFileAsync(logoName, logoBase64);
         nextLogoUrl = `/api/public/logo/${saved.storedFileName}`;
+        nextBrandingAssets[saved.storedFileName] = {
+          mimeType: saved.mimeType,
+          base64: saved.base64,
+        };
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menyimpan logo.' });
         return;
@@ -882,6 +927,10 @@ export function createApiApp(): express.Express {
       try {
         const savedBg = await saveSafeUploadFileAsync(heroBgName, heroBgBase64);
         nextHeroBgUrl = `/api/public/background/${savedBg.storedFileName}`;
+        nextBrandingAssets[savedBg.storedFileName] = {
+          mimeType: savedBg.mimeType,
+          base64: savedBg.base64,
+        };
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menyimpan gambar latar belakang.' });
         return;
@@ -905,7 +954,7 @@ export function createApiApp(): express.Express {
       ...db.settings,
       portalTitle: safePortalTitle || db.settings.portalTitle,
       heroHeadline: safeHeadline || db.settings.heroHeadline,
-      heroDescription: safeDesc || db.settings.heroDescription,
+      heroDescription: heroDescription !== undefined ? safeDesc : db.settings.heroDescription,
       heroBackgroundUrl: nextHeroBgUrl,
       heroBannerStyle: nextHeroBannerStyle,
       footerText: safeFooterText,
@@ -919,6 +968,8 @@ export function createApiApp(): express.Express {
       updatedAt: new Date().toISOString(),
       updatedBy: adminUser?.name ?? 'Admin',
     };
+    db.brandingAssets = nextBrandingAssets;
+    pruneUnusedBrandingAssets(db);
     await saveDbAsync(db);
     res.json({ settings: db.settings, branding: pickPublicBranding(db.settings) });
   }));
@@ -2164,6 +2215,16 @@ export function createApiApp(): express.Express {
     });
   });
 
+  // Admin: credentials & parent-link bundle for owner-isolated Firestore sync (salted scrypt hashes only)
+  app.get('/api/admin/cloud-bundle', requireAuth('admin'), (_req, res) => {
+    const db = getDb();
+    reconcileAuthUsers(db);
+    res.json({
+      users: db.users,
+      parents: db.parents,
+    });
+  });
+
   // Admin: create Teacher (Guru / Wali Kelas / Piket & BK)
   app.post('/api/admin/teachers', requireAuth('admin'), asyncHandler(async (req, res) => {
     const { nip, name, password, subRole, isHomeroom, isPicketOrBk } = req.body as {
@@ -2441,17 +2502,19 @@ export function createApiApp(): express.Express {
       return;
     }
     const user = db.users.find((u) => u.id === student.userId);
-    if (user && name?.trim()) {
-      user.name = name.trim();
+    const cleanStuName = sanitizePlainText(name, 120);
+    if (user && cleanStuName) {
+      user.name = cleanStuName;
     }
     if (classId) {
       student.classId = classId;
     }
-    if (student.parentId && parentName?.trim()) {
+    const cleanParentName = sanitizePlainText(parentName, 120);
+    if (student.parentId && cleanParentName) {
       const parent = db.parents.find((p) => p.id === student.parentId);
       const parentUser = parent ? db.users.find((u) => u.id === parent.userId) : undefined;
       if (parentUser) {
-        parentUser.name = parentName.trim();
+        parentUser.name = cleanParentName;
       }
     }
     await saveDbAsync(db);
@@ -2951,6 +3014,7 @@ export function createApiApp(): express.Express {
       return;
     }
     user.passwordHash = hashPassword(newPassword.trim());
+    user.active = true;
 
     const nowIso = new Date().toISOString();
     for (const resetReq of db.passwordResetRequests ?? []) {
@@ -2964,44 +3028,141 @@ export function createApiApp(): express.Express {
       }
     }
 
+    loginRateLimiter.clearAll();
     await saveDbAsync(db);
     res.json({ ok: true });
   }));
 
-  // Admin: export & restore full database JSON backup
-  app.get('/api/admin/backup', requireAuth('admin'), (_req, res) => {
+  // Admin: export & restore full database JSON backup (includes uploaded logo & banner images)
+  app.get('/api/admin/backup', requireAuth('admin'), asyncHandler(async (_req, res) => {
     const db = getDb();
+    const embeddedAssets: Record<string, { mimeType: string; base64: string }> = {
+      ...(db.brandingAssets ?? {}),
+    };
+    const activeUrls: Array<string | undefined> = [
+      db.settings.logoUrl,
+      db.settings.heroBackgroundUrl,
+      ...(db.settings.roleThemes
+        ? Object.values(db.settings.roleThemes).map((t) => t?.bannerBackgroundUrl)
+        : []),
+    ];
+    for (const url of activeUrls) {
+      if (!url) continue;
+      if (!url.startsWith('/api/public/logo/') && !url.startsWith('/api/public/background/')) {
+        continue;
+      }
+      const filename = path.basename(url);
+      if (!embeddedAssets[filename]) {
+        const buf = await readSafeUploadBufferAsync(filename);
+        if (buf && buf.length > 0) {
+          embeddedAssets[filename] = {
+            mimeType: inferMimeFromFilename(filename),
+            base64: buf.toString('base64'),
+          };
+        }
+      }
+    }
+
+    const exportPayload: SchoolDatabase = {
+      ...db,
+      ...(Object.keys(embeddedAssets).length > 0 ? { brandingAssets: embeddedAssets } : {}),
+    };
+
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="siakad-backup-${getSchoolTodayYmd()}.json"`,
+      `attachment; filename="siakad-database-${getSchoolTodayYmd()}.json"`,
     );
-    res.send(JSON.stringify(db, null, 2));
-  });
+    res.send(JSON.stringify(exportPayload, null, 2));
+  }));
 
-  app.post('/api/admin/backup/restore', requireAuth('admin'), asyncHandler(async (req, res) => {
-    const { backup } = req.body as { backup?: unknown };
-    if (!backup || typeof backup !== 'object' || Array.isArray(backup)) {
-      res.status(400).json({ error: 'Format berkas cadangan JSON tidak valid.' });
+  app.post('/api/admin/backup/restore', requireAuth('admin'), asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const bodyObj = req.body as { backup?: unknown } & Record<string, unknown>;
+    const rawCandidate =
+      bodyObj && typeof bodyObj === 'object' && 'backup' in bodyObj && bodyObj.backup !== undefined
+        ? bodyObj.backup
+        : bodyObj;
+
+    if (!rawCandidate || typeof rawCandidate !== 'object' || Array.isArray(rawCandidate)) {
+      res.status(400).json({ error: 'Format berkas database JSON tidak valid.' });
       return;
     }
-    const restored = normalizeDb(backup as Parameters<typeof normalizeDb>[0]);
+
+    const candidateRecord = rawCandidate as Record<string, unknown>;
+    const hasKnownDatabaseShape =
+      Boolean(candidateRecord.settings && typeof candidateRecord.settings === 'object') ||
+      Array.isArray(candidateRecord.users) ||
+      Array.isArray(candidateRecord.classes) ||
+      Array.isArray(candidateRecord.teachers) ||
+      Array.isArray(candidateRecord.students);
+    if (!hasKnownDatabaseShape) {
+      res.status(400).json({ error: 'Isi file JSON bukan cadangan database SIAKAD yang valid.' });
+      return;
+    }
+
+    const restored = normalizeDb(candidateRecord as Parameters<typeof normalizeDb>[0]);
+    pruneUnusedBrandingAssets(restored);
+    await restoreBrandingAssetsToUploadsAsync(restored);
+    loginRateLimiter.clearAll();
     await saveDbAsync(restored);
+
+    // Ensure the currently signed-in admin keeps a valid session token even if imported DB has a different admin ID
+    const currentAdminStillExists = restored.users.find(
+      (u) => u.id === req.authUser!.userId && u.role === 'admin' && u.active,
+    );
+    const activeAdmin =
+      currentAdminStillExists ?? restored.users.find((u) => u.role === 'admin' && u.active);
+    let refreshedToken: string | undefined;
+    if (activeAdmin) {
+      refreshedToken = signSessionToken({
+        userId: activeAdmin.id,
+        username: activeAdmin.username,
+        role: activeAdmin.role,
+      });
+      setSessionCookie(req, res, refreshedToken);
+    }
+
     res.json({
       ok: true,
+      ...(refreshedToken ? { token: refreshedToken } : {}),
       counts: {
         classes: restored.classes.length,
         teachers: restored.teachers.length,
         students: restored.students.length,
+        parents: restored.parents.length,
+        schedules: restored.schedules.length,
         attendances: restored.attendances.length,
+        leaves: restored.leaves.length,
+        counselings: restored.counselings.length,
+        tasks: restored.tasks.length,
+        announcements: restored.announcements.length,
       },
+      branding: pickPublicBranding(restored.settings),
+      settings: restored.settings,
     });
   }));
 
   // Admin: hydrate/restore normalized admin records from Firebase Firestore
-  app.post('/api/admin/sync-firestore', requireAuth('admin'), asyncHandler(async (req, res) => {
+  app.post('/api/admin/sync-firestore', requireAuth('admin'), asyncHandler(async (req: AuthenticatedRequest, res) => {
     const body = req.body as {
       settings?: Partial<SchoolDatabase['settings']>;
+      users?: Array<{
+        id?: string;
+        username?: string;
+        nisnOrNip?: string;
+        name?: string;
+        role?: UserRole;
+        subRole?: string;
+        passwordHash?: string;
+        active?: boolean;
+        createdAt?: string;
+      }>;
+      parents?: Array<{
+        id?: string;
+        userId?: string;
+        phone?: string;
+        childNisList?: string[];
+      }>;
       classes?: Array<{ id?: string; name?: string; homeroomTeacherId?: string }>;
       teachers?: Array<{
         id?: string;
@@ -3122,6 +3283,96 @@ export function createApiApp(): express.Express {
       db.settings.updatedBy = req.authUser?.username ?? 'Admin Firestore Sync';
     }
 
+    if (Array.isArray(body.users)) {
+      for (const rawU of body.users) {
+        if (!rawU || typeof rawU !== 'object') continue;
+        const cleanId = sanitizePlainText(rawU.id, 128);
+        const cleanUsername = sanitizePlainText(rawU.username ?? rawU.nisnOrNip ?? cleanId, 80);
+        const cleanNisnOrNip = sanitizePlainText(rawU.nisnOrNip ?? cleanUsername, 80);
+        const cleanName = sanitizePlainText(rawU.name ?? cleanUsername, 140);
+        const role = rawU.role;
+        if (!cleanId || !cleanUsername || !cleanName) continue;
+        if (role !== 'admin' && role !== 'guru' && role !== 'siswa' && role !== 'orang_tua') continue;
+        const subRole = sanitizePlainText(rawU.subRole ?? '', 160);
+        const validHash = isValidPasswordHash(rawU.passwordHash) ? rawU.passwordHash : '';
+        const isActive = rawU.active !== false;
+
+        let existing = db.users.find((x) => x.id === cleanId);
+        if (!existing) {
+          existing = db.users.find(
+            (x) =>
+              x.role === role &&
+              (x.username.trim().toLowerCase() === cleanUsername.toLowerCase() ||
+                x.nisnOrNip.trim().toLowerCase() === cleanNisnOrNip.toLowerCase()),
+          );
+        }
+
+        if (existing) {
+          const oldId = existing.id;
+          if (oldId !== cleanId && !db.users.some((x) => x.id === cleanId)) {
+            existing.id = cleanId;
+            for (const t of db.teachers) if (t.userId === oldId) t.userId = cleanId;
+            for (const s of db.students) if (s.userId === oldId) s.userId = cleanId;
+            for (const p of db.parents) if (p.userId === oldId) p.userId = cleanId;
+          }
+          existing.username = cleanUsername;
+          existing.nisnOrNip = cleanNisnOrNip;
+          existing.name = cleanName;
+          existing.role = role;
+          if (subRole) existing.subRole = subRole;
+          if (validHash) existing.passwordHash = validHash;
+          existing.active = existing.id === req.authUser?.userId ? true : isActive;
+        } else {
+          const fallbackSeed = cleanNisnOrNip || cleanUsername || cleanId;
+          db.users.push({
+            id: cleanId,
+            username: cleanUsername,
+            nisnOrNip: cleanNisnOrNip,
+            name: cleanName,
+            role,
+            ...(subRole ? { subRole } : {}),
+            passwordHash:
+              validHash ||
+              hashPassword(fallbackSeed.length >= 6 ? fallbackSeed : `${fallbackSeed}123456`),
+            active: isActive,
+            createdAt: typeof rawU.createdAt === 'string' && rawU.createdAt ? rawU.createdAt : nowIso,
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(body.parents)) {
+      for (const rawP of body.parents) {
+        if (!rawP || typeof rawP !== 'object') continue;
+        const cleanId = sanitizePlainText(rawP.id, 128);
+        const cleanUserId = sanitizePlainText(rawP.userId, 128);
+        const cleanPhone = sanitizePlainText(rawP.phone ?? '-', 40) || '-';
+        const childNisList = Array.isArray(rawP.childNisList)
+          ? Array.from(
+              new Set(rawP.childNisList.map((n) => sanitizePlainText(n, 64)).filter(Boolean)),
+            ).slice(0, 20)
+          : [];
+        if (!cleanId || !cleanUserId) continue;
+        const existing = db.parents.find((p) => p.id === cleanId || p.userId === cleanUserId);
+        if (existing) {
+          existing.userId = cleanUserId;
+          existing.phone = cleanPhone;
+          for (const nisItem of childNisList) {
+            if (!existing.childNisList.some((c) => c.toLowerCase() === nisItem.toLowerCase())) {
+              existing.childNisList.push(nisItem);
+            }
+          }
+        } else {
+          db.parents.push({
+            id: cleanId,
+            userId: cleanUserId,
+            phone: cleanPhone,
+            childNisList,
+          });
+        }
+      }
+    }
+
     if (Array.isArray(body.classes)) {
       for (const cls of body.classes) {
         const id = sanitizePlainText(cls.id, 128);
@@ -3146,9 +3397,15 @@ export function createApiApp(): express.Express {
         if (!id || !nip || !name) continue;
         const userId = sanitizePlainText(t.userId || makeId('u'), 128);
         const subRole = sanitizePlainText(t.subRole ?? 'Guru Mapel', 160);
-        let usr = db.users.find((u) => u.id === userId || u.username === nip);
+        let usr = db.users.find(
+          (u) =>
+            u.id === userId ||
+            (u.role === 'guru' &&
+              (u.username.trim().toLowerCase() === nip.toLowerCase() ||
+                u.nisnOrNip.trim().toLowerCase() === nip.toLowerCase())),
+        );
         if (!usr) {
-          const passwordHash = await hashPassword(nip.length >= 6 ? nip : `${nip}123456`);
+          const passwordHash = hashPassword(nip.length >= 6 ? nip : `${nip}123456`);
           usr = {
             id: userId,
             username: nip,
@@ -3166,6 +3423,10 @@ export function createApiApp(): express.Express {
           usr.nisnOrNip = nip;
           usr.username = nip;
           usr.subRole = subRole;
+          usr.active = true;
+          if (!isValidPasswordHash(usr.passwordHash)) {
+            usr.passwordHash = hashPassword(nip.length >= 6 ? nip : `${nip}123456`);
+          }
         }
         const existing = db.teachers.find((row) => row.id === id);
         if (existing) {
@@ -3192,9 +3453,15 @@ export function createApiApp(): express.Express {
         const classId = sanitizePlainText(st.classId, 128);
         if (!nis || !name || !classId) continue;
         const userId = sanitizePlainText(st.userId || makeId('u'), 128);
-        let stuUser = db.users.find((u) => u.id === userId || u.username === nis);
+        let stuUser = db.users.find(
+          (u) =>
+            u.id === userId ||
+            (u.role === 'siswa' &&
+              (u.username.trim().toLowerCase() === nis.toLowerCase() ||
+                u.nisnOrNip.trim().toLowerCase() === nis.toLowerCase())),
+        );
         if (!stuUser) {
-          const passwordHash = await hashPassword(nis.length >= 6 ? nis : `${nis}123456`);
+          const passwordHash = hashPassword(nis.length >= 6 ? nis : `${nis}123456`);
           stuUser = {
             id: userId,
             username: nis,
@@ -3211,15 +3478,35 @@ export function createApiApp(): express.Express {
           stuUser.name = name;
           stuUser.nisnOrNip = nis;
           stuUser.username = nis;
+          stuUser.active = true;
+          if (!isValidPasswordHash(stuUser.passwordHash)) {
+            stuUser.passwordHash = hashPassword(nis.length >= 6 ? nis : `${nis}123456`);
+          }
         }
 
         let parentId: string | undefined;
+        const existingParentLink = db.parents.find((p) =>
+          p.childNisList.some((c) => c.toLowerCase() === nis.toLowerCase()),
+        );
         const parentName = sanitizePlainText(st.parentName ?? '', 140);
         const parentUsername = sanitizePlainText(st.parentUsername ?? `ortu.${nis}`, 80);
-        if (parentName && parentName !== '-') {
-          let parentUser = db.users.find((u) => u.role === 'orang_tua' && u.username === parentUsername);
+
+        if (existingParentLink) {
+          parentId = existingParentLink.id;
+          const existingParentUser = db.users.find((u) => u.id === existingParentLink.userId);
+          if (existingParentUser) {
+            if (parentName && parentName !== '-') existingParentUser.name = parentName;
+            existingParentUser.active = true;
+          }
+        } else if (parentName && parentName !== '-') {
+          let parentUser = db.users.find(
+            (u) =>
+              u.role === 'orang_tua' &&
+              (u.username.trim().toLowerCase() === parentUsername.toLowerCase() ||
+                u.nisnOrNip.trim().toLowerCase() === parentUsername.toLowerCase()),
+          );
           if (!parentUser) {
-            const pHash = await hashPassword(nis.length >= 6 ? nis : `${nis}123456`);
+            const pHash = hashPassword(nis.length >= 6 ? nis : `${nis}123456`);
             parentUser = {
               id: makeId('u'),
               username: parentUsername,
@@ -3234,6 +3521,7 @@ export function createApiApp(): express.Express {
             db.users.push(parentUser);
           } else {
             parentUser.name = parentName;
+            parentUser.active = true;
           }
           let parentRec = db.parents.find((p) => p.userId === parentUser.id);
           if (!parentRec) {
@@ -3244,13 +3532,15 @@ export function createApiApp(): express.Express {
               childNisList: [nis],
             };
             db.parents.push(parentRec);
-          } else if (!parentRec.childNisList.includes(nis)) {
+          } else if (!parentRec.childNisList.some((c) => c.toLowerCase() === nis.toLowerCase())) {
             parentRec.childNisList.push(nis);
           }
           parentId = parentRec.id;
         }
 
-        const existing = db.students.find((row) => row.nis === nis || row.userId === stuUser.id);
+        const existing = db.students.find(
+          (row) => row.nis.toLowerCase() === nis.toLowerCase() || row.userId === stuUser.id,
+        );
         if (existing) {
           existing.userId = stuUser.id;
           existing.nis = nis;
@@ -3363,10 +3653,14 @@ export function createApiApp(): express.Express {
       }
     }
 
+    reconcileAuthUsers(db);
+    loginRateLimiter.clearAll();
     await saveDbAsync(db);
     res.json({
       ok: true,
       counts: {
+        users: db.users.length,
+        parents: db.parents.length,
         classes: db.classes.length,
         teachers: db.teachers.length,
         students: db.students.length,

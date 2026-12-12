@@ -30,7 +30,7 @@ import {
 import {
   checkSchoolRadius,
   computePretestRemainingSeconds,
-  formatLocalYmd,
+  formatSchoolYmd,
   formatTimerSeconds,
   parseQrPayload,
 } from '../shared/domain.ts';
@@ -132,7 +132,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
 
   // Leave request form state
   const [leaveCategory, setLeaveCategory] = useState<'Izin Keluar' | 'Sakit' | 'Keperluan'>('Izin Keluar');
-  const [leaveDate, setLeaveDate] = useState(formatLocalYmd());
+  const [leaveDate, setLeaveDate] = useState(() => formatSchoolYmd());
   const [leaveDays, setLeaveDays] = useState(1);
   const [leaveReason, setLeaveReason] = useState('');
   const [leaveExitTime, setLeaveExitTime] = useState('10:00');
@@ -166,6 +166,8 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
   startedAtRef.current = startedAtMap;
   const lastViolationTsRef = useRef<number>(0);
   const autoSubmittedRef = useRef<Set<string>>(new Set());
+  const submittingTaskRef = useRef(false);
+  submittingTaskRef.current = submittingTask;
 
   // Password change state
   const [currentPassword, setCurrentPassword] = useState('');
@@ -465,7 +467,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
 
   const submitPretestPayload = useCallback(
     async (task: StudentTask, allowUnanswered: boolean) => {
-      if (submittingTask) return;
+      if (submittingTaskRef.current) return;
       const qLen = task.questions?.length ?? 0;
       const rawAnswers = answersRef.current[task.id] ?? [];
       const normalizedAnswers = Array.from({ length: qLen }, (_, idx) => {
@@ -482,6 +484,7 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
       const startedMs = startedAtRef.current[task.id];
       const elapsedSeconds = startedMs ? Math.max(0, Math.round((Date.now() - startedMs) / 1000)) : undefined;
 
+      submittingTaskRef.current = true;
       setSubmittingTask(true);
       setFeedback(null);
       try {
@@ -513,10 +516,11 @@ export function StudentWorkspace({ user, onLogout }: StudentWorkspaceProps) {
           text: err instanceof Error ? err.message : 'Gagal mengirim jawaban Pre-test.',
         });
       } finally {
+        submittingTaskRef.current = false;
         setSubmittingTask(false);
       }
     },
-    [loadData, submittingTask, user.id],
+    [loadData, user.id],
   );
 
   // Identify active running timed Pre-test

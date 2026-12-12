@@ -63,6 +63,10 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(keyBuf, derivedBuf);
 }
 
+export function isValidPasswordHash(storedHash: unknown): storedHash is string {
+  return typeof storedHash === 'string' && /^[0-9a-f]{32}:[0-9a-f]{128}$/i.test(storedHash);
+}
+
 export function verifyConstantTimeSecret(candidate: string, expected: string): boolean {
   const a = crypto.createHash('sha256').update(candidate).digest();
   const b = crypto.createHash('sha256').update(expected).digest();
@@ -279,5 +283,9 @@ export class LoginRateLimiter {
 
   clear(key: string): void {
     this.entries.delete(key);
+  }
+
+  clearAll(): void {
+    this.entries.clear();
   }
 }

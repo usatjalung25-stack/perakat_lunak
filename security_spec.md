@@ -1,12 +1,12 @@
 # SIAKAD Firestore Security Specification (Phase 0 TDD)
 
 ## 1. Data Invariants
-1. Every admin workspace root `/admins/{adminId}` and its subcollections (`/portal_settings`, `/classes`, `/teachers`, `/students`, `/schedules`, `/announcements`, `/tasks`, `/attendances`) can ONLY be read or written by the verified Google owner whose `request.auth.uid == adminId` and `request.auth.token.email_verified == true`.
+1. Every admin workspace root `/admins/{adminId}` and its subcollections (`/portal_settings`, `/portal_users`, `/parents`, `/classes`, `/teachers`, `/students`, `/schedules`, `/announcements`, `/tasks`, `/attendances`) can ONLY be read or written by the verified Google owner whose `request.auth.uid == adminId` and `request.auth.token.email_verified == true`.
 2. Subcollection access enforces the Master Gate (`exists(/databases/$(database)/documents/admins/$(adminId))` and `get(/databases/$(database)/documents/admins/$(adminId)).data.ownerUid == request.auth.uid`).
-3. All document IDs (`adminId`, `settingId`, `classId`, `teacherId`, `studentId`, `scheduleId`, `announcementId`, `taskId`, `attendanceId`) must match `^[a-zA-Z0-9_\-]+$` with length `1..128` on single-document operations (`get`, `create`, `update`, `delete`).
+3. All document IDs (`adminId`, `settingId`, `portalUserId`, `parentId`, `classId`, `teacherId`, `studentId`, `scheduleId`, `announcementId`, `taskId`, `attendanceId`) must match `^[a-zA-Z0-9_\-]+$` with length `1..128` on single-document operations (`get`, `create`, `update`, `delete`).
 4. Every `create` enforces `hasAll` + `hasOnly` key allowlists, strict data types, `.size()` bounds on all strings, `ownerUid == request.auth.uid`, and `createdAt == request.time && updatedAt == request.time`.
 5. Every `update` validates the full entity via `isValid[Entity](incoming())`, uses explicit `affectedKeys().hasOnly(...)` allowlists, forbids mutating `createdAt` or `ownerUid`, and mandates `updatedAt == request.time`.
-6. No base64 binary blobs or serialized JSON blobs are accepted in Firestore fields (`logoUrl` / `heroBackgroundUrl` bounded `<= 500`, `questions` array strictly bounded `<= 50` map elements).
+6. No base64 binary blobs, serialized oversized JSON blobs, or plaintext passwords are accepted in Firestore (`logoUrl` / `heroBackgroundUrl` bounded `<= 500`, `questions` array bounded `<= 50`, `childNisList` bounded `<= 20`, and `/portal_users` only stores salted scrypt `passwordHash` matching `^[0-9a-fA-F]{32}:[0-9a-fA-F]{128}$`).
 
 ## 2. The "Dirty Dozen" Attack Payloads (All Must Return PERMISSION_DENIED)
 1. **Unauthenticated read on `/admins/uid1/students/20261001`**: `{ auth: null, op: "get" }` -> Rejected (no auth).

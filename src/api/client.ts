@@ -367,3 +367,26 @@ export async function downloadAuthenticatedUpload(storedPath: string, displayNam
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 }
+
+export async function downloadAdminDatabaseBackup(suggestedFilename: string): Promise<void> {
+  const headers = new Headers();
+  if (authToken) {
+    headers.set('Authorization', `Bearer ${authToken}`);
+  }
+  const res = await fetch('/api/admin/backup', {
+    credentials: 'include',
+    headers,
+  });
+  if (!res.ok) {
+    throw new Error('Gagal mengunduh file database sekolah.');
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = suggestedFilename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}

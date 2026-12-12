@@ -11,6 +11,7 @@ import {
 import { apiRequest, setAuthToken } from '../api/client.ts';
 import type { PublicUser } from '../shared/types.ts';
 import { AcademicCrest } from './AcademicLogo.tsx';
+import defaultHeroCampusImg from '../assets/images/campus_portal_hero_1796636306839.jpg';
 import {
   DEFAULT_BRANDING,
   resolveBannerVisuals,
@@ -105,7 +106,7 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
   const resolvedHeroImgSrc =
     heroBgUrl && heroBgUrl !== 'none'
       ? heroBgUrl
-      : '/src/assets/images/campus_portal_hero_1796636306839.jpg';
+      : defaultHeroCampusImg;
   const heroVisuals = resolveBannerVisuals({
     fit: branding.heroBannerStyle?.fit,
     position: branding.heroBannerStyle?.position,
@@ -121,7 +122,10 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
     setHeroImgFailed(false);
   }, [heroBgUrl]);
 
-  const heroDescriptionText = branding.heroDescription || DEFAULT_BRANDING.heroDescription;
+  const heroDescriptionText =
+    branding.heroDescription !== undefined
+      ? branding.heroDescription
+      : DEFAULT_BRANDING.heroDescription ?? '';
   const studentTheme = resolveRoleTheme(branding, 'siswa');
   const teacherTheme = resolveRoleTheme(branding, 'guru');
   const parentTheme = resolveRoleTheme(branding, 'orang_tua');
@@ -192,13 +196,15 @@ export function LoginPortal({ onAuthenticated }: LoginPortalProps) {
               >
                 {branding.heroHeadline}
               </h1>
-              <p
-                className={`text-sm mt-2 max-w-xl leading-relaxed ${
-                  heroVisuals.isLightText ? 'text-slate-100' : 'text-slate-700'
-                }`}
-              >
-                {heroDescriptionText}
-              </p>
+              {heroDescriptionText.trim() && (
+                <p
+                  className={`text-sm mt-2 max-w-xl leading-relaxed ${
+                    heroVisuals.isLightText ? 'text-slate-100' : 'text-slate-700'
+                  }`}
+                >
+                  {heroDescriptionText}
+                </p>
+              )}
             </div>
           </div>
 

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Bell, CalendarCheck, ClipboardList, KeyRound, RefreshCw, Send } from 'lucide-react';
 import { apiRequest, readFileAsBase64, readStoredTab, writeStoredTab } from '../api/client.ts';
-import { formatLocalYmd } from '../shared/domain.ts';
+import { formatSchoolYmd } from '../shared/domain.ts';
 import type {
   AttendanceRecord,
   LeaveRequest,
@@ -53,7 +53,7 @@ export function ParentWorkspace({ user, onLogout }: ParentWorkspaceProps) {
 
   const [selectedNis, setSelectedNis] = useState('');
   const [category, setCategory] = useState<'Sakit' | 'Keperluan'>('Sakit');
-  const [date, setDate] = useState(formatLocalYmd());
+  const [date, setDate] = useState(() => formatSchoolYmd());
   const [durationDays, setDurationDays] = useState(1);
   const [reason, setReason] = useState('');
   const [attachment, setAttachment] = useState<{ name: string; base64: string } | null>(null);

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Clock, FileUp, Plus, Sparkles, Trash2 } from 'lucide-react';
 import { apiRequest, clearDraft, readDraft, readFileAsBase64, writeDraft } from '../api/client.ts';
-import { formatLocalYmd } from '../shared/domain.ts';
+import { formatSchoolYmd } from '../shared/domain.ts';
 import type { Classroom, PretestQuestion } from '../shared/types.ts';
 
 interface BuilderDraft {
@@ -36,7 +36,7 @@ export function PretestBuilderPanel({
   const [subject, setSubject] = useState(initialDraft?.subject ?? '');
   const [classId, setClassId] = useState(initialDraft?.classId ?? 'ALL');
   const [description, setDescription] = useState(initialDraft?.description ?? '');
-  const [deadline, setDeadline] = useState(initialDraft?.deadline ?? `${formatLocalYmd()}T23:59`);
+  const [deadline, setDeadline] = useState(initialDraft?.deadline ?? `${formatSchoolYmd()}T23:59`);
   const [durationMinutes, setDurationMinutes] = useState(initialDraft?.durationMinutes ?? '15');
   const [questions, setQuestions] = useState<PretestQuestion[]>(
     initialDraft?.questions && initialDraft.questions.length > 0

@@ -4,12 +4,14 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { Pool } from 'pg';
 import type {
+  BrandingAssetBlob,
   PublicUser,
   QrAttendanceSession,
   SchoolDatabase,
+  SchoolGeofenceSettings,
   UserAccount,
 } from '../src/shared/types.ts';
-import { setRuntimeSessionSecret } from './auth.ts';
+import { hashPassword, isValidPasswordHash, setRuntimeSessionSecret } from './auth.ts';
 
 // Precomputed salted scrypt hash for initial Admin (ADmin28) so no plaintext credential exists in source code.
 export const INITIAL_ADMIN_USERNAME = 'ADmin28';
@@ -471,12 +473,71 @@ export function createInitialSeed(): SchoolDatabase {
 
 export function normalizeDb(parsed: Partial<SchoolDatabase>): SchoolDatabase {
   const base = createInitialSeed();
+  const safeBrandingAssets: Record<string, BrandingAssetBlob> = {};
+  if (parsed.brandingAssets && typeof parsed.brandingAssets === 'object' && !Array.isArray(parsed.brandingAssets)) {
+    for (const [k, v] of Object.entries(parsed.brandingAssets)) {
+      if (
+        typeof k === 'string' &&
+        k.length > 0 &&
+        v &&
+        typeof v === 'object' &&
+        typeof v.mimeType === 'string' &&
+        typeof v.base64 === 'string' &&
+        v.base64.length > 0
+      ) {
+        safeBrandingAssets[path.basename(k)] = {
+          mimeType: v.mimeType,
+          base64: v.base64,
+        };
+      }
+    }
+  }
+
+  const rawSettings: Partial<SchoolGeofenceSettings> =
+    parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {};
+  const mergedRoleThemes = {
+    siswa: { ...base.settings.roleThemes?.siswa, ...(rawSettings.roleThemes?.siswa ?? {}) },
+    guru: { ...base.settings.roleThemes?.guru, ...(rawSettings.roleThemes?.guru ?? {}) },
+    orang_tua: { ...base.settings.roleThemes?.orang_tua, ...(rawSettings.roleThemes?.orang_tua ?? {}) },
+    admin: { ...base.settings.roleThemes?.admin, ...(rawSettings.roleThemes?.admin ?? {}) },
+  };
+
+  const normalizedUsers: UserAccount[] =
+    Array.isArray(parsed.users) && parsed.users.length > 0
+      ? parsed.users
+          .filter((u): u is UserAccount => Boolean(u && typeof u === 'object' && u.id && u.role))
+          .map((u) => {
+            const rawUsername = String(u.username ?? u.nisnOrNip ?? u.id).trim();
+            const rawNisnOrNip = String(u.nisnOrNip ?? rawUsername).trim();
+            const safeHash = isValidPasswordHash(u.passwordHash)
+              ? u.passwordHash
+              : hashPassword(
+                  rawNisnOrNip.length >= 6 ? rawNisnOrNip : `${rawNisnOrNip || u.id}123456`,
+                );
+            return {
+              ...u,
+              username: rawUsername,
+              nisnOrNip: rawNisnOrNip || rawUsername,
+              name: String(u.name ?? rawUsername).trim(),
+              active: u.active !== false,
+              passwordHash: safeHash,
+              createdAt: typeof u.createdAt === 'string' && u.createdAt ? u.createdAt : base.settings.updatedAt,
+            };
+          })
+      : base.users;
+
   const normalized: SchoolDatabase = {
     settings: {
       ...base.settings,
-      ...(parsed.settings ?? {}),
+      ...rawSettings,
+      heroBannerStyle: {
+        ...base.settings.heroBannerStyle,
+        ...(rawSettings.heroBannerStyle ?? {}),
+      },
+      roleThemes: mergedRoleThemes,
     },
-    users: Array.isArray(parsed.users) && parsed.users.length > 0 ? parsed.users : base.users,
+    ...(Object.keys(safeBrandingAssets).length > 0 ? { brandingAssets: safeBrandingAssets } : {}),
+    users: normalizedUsers,
     classes: Array.isArray(parsed.classes) ? parsed.classes : [],
     students: Array.isArray(parsed.students) ? parsed.students : [],
     parents: Array.isArray(parsed.parents) ? parsed.parents : [],
@@ -506,7 +567,155 @@ export function normalizeDb(parsed: Partial<SchoolDatabase>): SchoolDatabase {
     legacyAdmin.passwordHash = INITIAL_ADMIN_PASSWORD_HASH;
   }
 
+  reconcileAuthUsers(normalized);
   return normalized;
+}
+
+export function reconcileAuthUsers(db: SchoolDatabase): void {
+  const nowIso = db.settings?.updatedAt || new Date().toISOString();
+
+  for (const u of db.users) {
+    u.username = String(u.username ?? u.nisnOrNip ?? u.id).trim();
+    u.nisnOrNip = String(u.nisnOrNip ?? u.username).trim() || u.username;
+    u.name = String(u.name ?? u.username).trim() || u.username;
+    u.active = u.active !== false;
+    if (!isValidPasswordHash(u.passwordHash)) {
+      const seed = u.nisnOrNip || u.username || u.id;
+      u.passwordHash = hashPassword(seed.length >= 6 ? seed : `${seed}123456`);
+    }
+    if (!u.createdAt) {
+      u.createdAt = nowIso;
+    }
+  }
+
+  for (const t of db.teachers) {
+    t.nip = String(t.nip ?? '').trim();
+    if (!t.nip) continue;
+    let usr =
+      db.users.find((u) => u.id === t.userId) ??
+      db.users.find(
+        (u) =>
+          u.role === 'guru' &&
+          (u.username.trim().toLowerCase() === t.nip.toLowerCase() ||
+            u.nisnOrNip.trim().toLowerCase() === t.nip.toLowerCase()),
+      );
+    if (!usr) {
+      const userId = t.userId || `u-guru-${t.id}`;
+      usr = {
+        id: userId,
+        username: t.nip,
+        nisnOrNip: t.nip,
+        name: t.nip,
+        role: 'guru',
+        subRole: 'Guru Mapel',
+        passwordHash: hashPassword(t.nip.length >= 6 ? t.nip : `${t.nip}123456`),
+        active: true,
+        createdAt: nowIso,
+      };
+      db.users.push(usr);
+    } else {
+      usr.active = true;
+      usr.role = 'guru';
+      if (!usr.username) usr.username = t.nip;
+      usr.nisnOrNip = t.nip;
+      if (!isValidPasswordHash(usr.passwordHash)) {
+        usr.passwordHash = hashPassword(t.nip.length >= 6 ? t.nip : `${t.nip}123456`);
+      }
+    }
+    t.userId = usr.id;
+  }
+
+  for (const s of db.students) {
+    s.nis = String(s.nis ?? '').trim();
+    if (!s.nis) continue;
+    let stuUser =
+      db.users.find((u) => u.id === s.userId) ??
+      db.users.find(
+        (u) =>
+          u.role === 'siswa' &&
+          (u.username.trim().toLowerCase() === s.nis.toLowerCase() ||
+            u.nisnOrNip.trim().toLowerCase() === s.nis.toLowerCase()),
+      );
+    if (!stuUser) {
+      const userId = s.userId || `u-siswa-${s.nis}`;
+      stuUser = {
+        id: userId,
+        username: s.nis,
+        nisnOrNip: s.nis,
+        name: s.nis,
+        role: 'siswa',
+        subRole: 'Siswa',
+        passwordHash: hashPassword(s.nis.length >= 6 ? s.nis : `${s.nis}123456`),
+        active: true,
+        createdAt: nowIso,
+      };
+      db.users.push(stuUser);
+    } else {
+      stuUser.active = true;
+      stuUser.role = 'siswa';
+      if (!stuUser.username) stuUser.username = s.nis;
+      stuUser.nisnOrNip = s.nis;
+      if (!isValidPasswordHash(stuUser.passwordHash)) {
+        stuUser.passwordHash = hashPassword(s.nis.length >= 6 ? s.nis : `${s.nis}123456`);
+      }
+    }
+    s.userId = stuUser.id;
+  }
+
+  for (const p of db.parents) {
+    p.childNisList = Array.from(
+      new Set((p.childNisList ?? []).map((n) => String(n).trim()).filter(Boolean)),
+    );
+    const fallbackCode = p.childNisList[0] ? `ortu.${p.childNisList[0]}` : `ortu.${p.id}`;
+    let parentUser =
+      db.users.find((u) => u.id === p.userId) ??
+      db.users.find(
+        (u) =>
+          u.role === 'orang_tua' &&
+          (u.username.trim().toLowerCase() === fallbackCode.toLowerCase() ||
+            u.nisnOrNip.trim().toLowerCase() === fallbackCode.toLowerCase()),
+      );
+    if (!parentUser) {
+      const userId = p.userId || `u-ortu-${p.id}`;
+      const seed = p.childNisList[0] || fallbackCode;
+      parentUser = {
+        id: userId,
+        username: fallbackCode,
+        nisnOrNip: fallbackCode,
+        name: `Orang Tua ${p.childNisList[0] ?? ''}`.trim(),
+        role: 'orang_tua',
+        subRole: 'Orang Tua / Wali',
+        passwordHash: hashPassword(seed.length >= 6 ? seed : `${seed}123456`),
+        active: true,
+        createdAt: nowIso,
+      };
+      db.users.push(parentUser);
+    } else {
+      parentUser.active = true;
+      parentUser.role = 'orang_tua';
+      if (!isValidPasswordHash(parentUser.passwordHash)) {
+        const seed = p.childNisList[0] || parentUser.username;
+        parentUser.passwordHash = hashPassword(seed.length >= 6 ? seed : `${seed}123456`);
+      }
+    }
+    p.userId = parentUser.id;
+
+    for (const childNis of p.childNisList) {
+      const stu = db.students.find((st) => st.nis.toLowerCase() === childNis.toLowerCase());
+      if (stu && (!stu.parentId || !db.parents.some((par) => par.id === stu.parentId))) {
+        stu.parentId = p.id;
+      }
+    }
+  }
+
+  for (const s of db.students) {
+    if (s.parentId) {
+      const parent = db.parents.find((par) => par.id === s.parentId);
+      if (parent && !parent.childNisList.some((c) => c.toLowerCase() === s.nis.toLowerCase())) {
+        parent.childNisList.push(s.nis);
+      }
+    }
+  }
 }
 
 let cachedDb: SchoolDatabase | null = null;
@@ -713,8 +922,12 @@ export async function saveSafeUploadFileAsync(
 ): Promise<{
   storedFileName: string;
   safeDisplayName: string;
+  mimeType: string;
+  base64: string;
 }> {
   const decoded = validateAndDecodeUpload(originalName, base64Content);
+  const encodedBase64 = decoded.buffer.toString('base64');
+  const mimeType = inferMimeFromFilename(decoded.storedFileName);
   try {
     const { uploadsDir } = ensureDirs();
     const resolved = path.resolve(uploadsDir, decoded.storedFileName);
@@ -731,11 +944,71 @@ export async function saveSafeUploadFileAsync(
   if (hasCloudDatabase()) {
     await cloudSet(
       `${REDIS_UPLOAD_PREFIX}${decoded.storedFileName}`,
-      decoded.buffer.toString('base64'),
+      encodedBase64,
     );
   }
 
-  return { storedFileName: decoded.storedFileName, safeDisplayName: decoded.safeDisplayName };
+  return {
+    storedFileName: decoded.storedFileName,
+    safeDisplayName: decoded.safeDisplayName,
+    mimeType,
+    base64: encodedBase64,
+  };
+}
+
+export function pruneUnusedBrandingAssets(db: SchoolDatabase): void {
+  if (!db.brandingAssets) return;
+  const activeNames = new Set<string>();
+  const addUrl = (url?: string) => {
+    if (!url) return;
+    if (url.startsWith('/api/public/logo/') || url.startsWith('/api/public/background/')) {
+      activeNames.add(path.basename(url));
+    }
+  };
+  addUrl(db.settings.logoUrl);
+  addUrl(db.settings.heroBackgroundUrl);
+  if (db.settings.roleThemes) {
+    for (const theme of Object.values(db.settings.roleThemes)) {
+      addUrl(theme?.bannerBackgroundUrl);
+    }
+  }
+  const pruned: Record<string, BrandingAssetBlob> = {};
+  for (const [k, v] of Object.entries(db.brandingAssets)) {
+    if (activeNames.has(k) && v?.base64) {
+      pruned[k] = v;
+    }
+  }
+  if (Object.keys(pruned).length > 0) {
+    db.brandingAssets = pruned;
+  } else {
+    delete db.brandingAssets;
+  }
+}
+
+export async function restoreBrandingAssetsToUploadsAsync(db: SchoolDatabase): Promise<void> {
+  if (!db.brandingAssets) return;
+  for (const [rawName, asset] of Object.entries(db.brandingAssets)) {
+    const safeName = path.basename(rawName);
+    if (!safeName || !asset?.base64) continue;
+    const cleaned = asset.base64.includes(',') ? (asset.base64.split(',')[1] ?? '') : asset.base64;
+    if (!cleaned) continue;
+    try {
+      const { uploadsDir } = ensureDirs();
+      const resolved = path.resolve(uploadsDir, safeName);
+      if (resolved.startsWith(uploadsDir + path.sep)) {
+        fs.writeFileSync(resolved, Buffer.from(cleaned, 'base64'));
+      }
+    } catch {
+      // Ignore disk errors if running with remote store only
+    }
+    if (hasCloudDatabase()) {
+      try {
+        await cloudSet(`${REDIS_UPLOAD_PREFIX}${safeName}`, cleaned);
+      } catch {
+        // Embedded asset remains available in db.brandingAssets fallback
+      }
+    }
+  }
 }
 
 export function resolveSafeUploadPath(storedFileName: string): string | null {

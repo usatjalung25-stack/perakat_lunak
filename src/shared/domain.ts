@@ -74,11 +74,37 @@ export function canTeacherEditAttendance(
   return recordDateYmd === todayYmd;
 }
 
+export const DEFAULT_SCHOOL_TIMEZONE = 'Asia/Jakarta';
+
 export function formatLocalYmd(date: Date = new Date()): string {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, '0');
   const day = String(date.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
+}
+
+export function formatSchoolYmd(
+  date: Date = new Date(),
+  timeZone: string = DEFAULT_SCHOOL_TIMEZONE,
+): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  } catch {
+    return formatLocalYmd(date);
+  }
+}
+
+export function canTeacherEditAttendanceInSchoolTz(
+  recordDateYmd: string,
+  now: Date = new Date(),
+  timeZone: string = DEFAULT_SCHOOL_TIMEZONE,
+): boolean {
+  return recordDateYmd === formatSchoolYmd(now, timeZone);
 }
 
 export function getIndonesianDayName(date: Date = new Date()): string {

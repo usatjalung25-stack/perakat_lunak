@@ -81,7 +81,7 @@ export function StudentQrScanner({ value, onChange, onScanSuccess }: StudentQrSc
             const decoded = jsQR(imgData.data, canvas.width, canvas.height);
             if (decoded && decoded.data) {
               onChange(decoded.data.trim());
-              setScanNotice('QR Code dari Guru berhasil dipindai. Klik "Catat Hadir" untuk mengirim.');
+              setScanNotice('QR Code dari Guru berhasil dipindai. Klik "Presensi Sekarang" untuk mengirim.');
               stopCamera();
               if (onScanSuccess) onScanSuccess(decoded.data.trim());
               return;
@@ -127,7 +127,7 @@ export function StudentQrScanner({ value, onChange, onScanSuccess }: StudentQrSc
         }
         const payload = decoded.data.trim();
         onChange(payload);
-        setScanNotice('QR Code dari gambar berhasil terbaca. Klik "Catat Hadir" untuk konfirmasi.');
+        setScanNotice('QR Code dari gambar berhasil terbaca. Klik "Presensi Sekarang" untuk konfirmasi.');
         if (onScanSuccess) onScanSuccess(payload);
       };
       img.onerror = () => setScanError('Berkas gambar tidak valid.');
@@ -259,7 +259,7 @@ export function StudentQrScanner({ value, onChange, onScanSuccess }: StudentQrSc
         <div className="p-2.5 rounded border border-emerald-200 bg-emerald-50 text-xs text-emerald-900 flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
           <span>
-            {scanNotice || 'QR Code presensi dari Guru siap dikirim. Klik "Catat Hadir".'}
+            {scanNotice || 'QR Code presensi dari Guru siap dikirim. Klik "Presensi Sekarang".'}
           </span>
         </div>
       )}

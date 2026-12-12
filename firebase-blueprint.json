@@ -266,6 +266,58 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PortalUser": {
+      "title": "PortalUser",
+      "description": "Synced user login account storing salted scrypt passwordHash under owner-isolated Admin workspace.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "nisnOrNip": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "role": { "type": "string", "enum": ["admin", "guru", "siswa", "orang_tua"] },
+        "subRole": { "type": "string", "minLength": 0, "maxLength": 160 },
+        "passwordHash": { "type": "string", "minLength": 10, "maxLength": 256, "pattern": "^[0-9a-fA-F]{32}:[0-9a-fA-F]{128}$" },
+        "active": { "type": "boolean" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "username",
+        "nisnOrNip",
+        "name",
+        "role",
+        "passwordHash",
+        "active",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ParentLink": {
+      "title": "ParentLink",
+      "description": "Parent or guardian record linking user account to student NISN list.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "phone": { "type": "string", "minLength": 0, "maxLength": 40 },
+        "childNisList": { "type": "array" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "childNisList",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -276,6 +328,14 @@
     "/admins/{adminId}/portal_settings/{settingId}": {
       "schema": { "$ref": "#/entities/PortalSettings" },
       "description": "Global school configuration, theme, and geofence settings saved by Admin."
+    },
+    "/admins/{adminId}/portal_users/{portalUserId}": {
+      "schema": { "$ref": "#/entities/PortalUser" },
+      "description": "Owner-isolated synced login accounts with salted scrypt password hashes."
+    },
+    "/admins/{adminId}/parents/{parentId}": {
+      "schema": { "$ref": "#/entities/ParentLink" },
+      "description": "Parent/guardian records linked to students."
     },
     "/admins/{adminId}/classes/{classId}": {
       "schema": { "$ref": "#/entities/Classroom" },

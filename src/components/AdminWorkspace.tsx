@@ -28,12 +28,15 @@ import type { User as FirebaseUser } from 'firebase/auth';
 import {
   apiRequest,
   clearLegacyAdminDeviceSnapshots,
+  downloadAdminDatabaseBackup,
   downloadAuthenticatedUpload,
   downloadCsv,
   readFileAsBase64,
   readStoredTab,
+  setAuthToken,
   writeStoredTab,
 } from '../api/client.ts';
+import defaultHeroCampusImg from '../assets/images/campus_portal_hero_1796636306839.jpg';
 import {
   signInWithGoogleForFirebase,
   signOutFromFirebase,
@@ -45,7 +48,7 @@ import {
   syncAdminDataToFirestore,
   type AdminSyncPayload,
 } from '../firebase/adminSync.ts';
-import { formatLocalYmd, type ClassRecapRow } from '../shared/domain.ts';
+import { formatSchoolYmd, type ClassRecapRow } from '../shared/domain.ts';
 import type {
   AnnouncementItem,
   AttendanceRecord,
@@ -67,6 +70,7 @@ import type {
   ScheduleItem,
   SchoolGeofenceSettings,
   TaskSubmission,
+  UserAccount,
   UserRole,
 } from '../shared/types.ts';
 import { AcademicCrest, PasswordInput, PortalShell, StatusTag, type NavItem } from './AcademicLogo.tsx';
@@ -211,17 +215,15 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
     orang_tua: { ...DEFAULT_ROLE_THEMES.orang_tua },
     admin: { ...DEFAULT_ROLE_THEMES.admin },
   }));
-  const [roleBannerFile, setRoleBannerFile] = useState<{
-    role: UserRole;
-    name: string;
-    base64: string;
-  } | null>(null);
+  const [roleBannerFiles, setRoleBannerFiles] = useState<
+    Partial<Record<UserRole, { name: string; base64: string }>>
+  >({});
   const [savingAppearance, setSavingAppearance] = useState(false);
 
   // Admin attendance entry within radius
   const [attNis, setAttNis] = useState('');
   const [attScheduleId, setAttScheduleId] = useState('');
-  const [attDate, setAttDate] = useState(formatLocalYmd());
+  const [attDate, setAttDate] = useState(formatSchoolYmd());
   const [attStatus, setAttStatus] = useState<AttendanceStatus>('Hadir');
   const [attNote, setAttNote] = useState('');
   const [savingAtt, setSavingAtt] = useState(false);
@@ -300,20 +302,33 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
   const [dbSearch, setDbSearch] = useState('');
   const [dbLastRefreshedAt, setDbLastRefreshedAt] = useState<string>('');
 
-  // Firebase Firestore cloud persistence state (optional cross-device sync)
+  // Firebase Firestore cloud persistence & Laptop JSON database state
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [firebaseReady, setFirebaseReady] = useState(false);
   const [cloudSyncing, setCloudSyncing] = useState(false);
   const [cloudLastSyncAt, setCloudLastSyncAt] = useState<string | null>(null);
   const [cloudError, setCloudError] = useState<string | null>(null);
+  const [downloadingDbFile, setDownloadingDbFile] = useState(false);
+  const [importingDbFile, setImportingDbFile] = useState(false);
+  const [dbFileError, setDbFileError] = useState<string | null>(null);
+  const [cloudBundle, setCloudBundle] = useState<{ users: UserAccount[]; parents: ParentRecord[] }>({
+    users: [],
+    parents: [],
+  });
   const lastSyncedFingerprintRef = useRef<string>('');
   const cloudHydratedRef = useRef<boolean>(false);
 
   const loadData = useCallback(async (options?: { syncForms?: boolean }) => {
     setLoadError(null);
     try {
-      const res = await apiRequest<AdminDashboardData>('/api/admin/dashboard');
+      const [res, bundle] = await Promise.all([
+        apiRequest<AdminDashboardData>('/api/admin/dashboard'),
+        apiRequest<{ users: UserAccount[]; parents: ParentRecord[] }>('/api/admin/cloud-bundle').catch(
+          () => ({ users: [], parents: [] }),
+        ),
+      ]);
       setData(res);
+      setCloudBundle(bundle);
       setDbLastRefreshedAt(new Date().toLocaleTimeString('id-ID'));
 
       if (!settingsHydratedRef.current || options?.syncForms) {
@@ -325,7 +340,11 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
         setStrictGeofence(res.settings.strictGeofence);
         setPortalTitle(res.settings.portalTitle || 'SIAKAD E-Learning');
         setHeroHeadline(res.settings.heroHeadline || '');
-        setHeroDescription(res.settings.heroDescription || DEFAULT_BRANDING.heroDescription || '');
+        setHeroDescription(
+          res.settings.heroDescription !== undefined
+            ? res.settings.heroDescription
+            : (DEFAULT_BRANDING.heroDescription ?? ''),
+        );
         setFooterText(res.settings.footerText || '');
         setPrimaryColor(res.settings.primaryColor || '#0F2A4A');
         setSidebarColor(res.settings.sidebarColor || '#0F2A4A');
@@ -403,18 +422,27 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
     return unsub;
   }, []);
 
-  const buildSyncPayload = useCallback((d: AdminDashboardData): AdminSyncPayload => {
-    return {
-      settings: d.settings,
-      classes: d.classes,
-      teachers: d.teachers,
-      students: d.students,
-      schedules: d.schedules,
-      announcements: d.announcements ?? [],
-      tasks: d.tasks,
-      attendances: d.attendances,
-    };
-  }, []);
+  const buildSyncPayload = useCallback(
+    (
+      d: AdminDashboardData,
+      bundle?: { users: UserAccount[]; parents: ParentRecord[] },
+    ): AdminSyncPayload => {
+      const activeBundle = bundle ?? cloudBundle;
+      return {
+        settings: d.settings,
+        users: activeBundle.users,
+        parents: activeBundle.parents.length > 0 ? activeBundle.parents : (d.parents ?? []),
+        classes: d.classes,
+        teachers: d.teachers,
+        students: d.students,
+        schedules: d.schedules,
+        announcements: d.announcements ?? [],
+        tasks: d.tasks,
+        attendances: d.attendances,
+      };
+    },
+    [cloudBundle],
+  );
 
   const handleManualCloudRestore = useCallback(
     async (silentIfEmpty = false) => {
@@ -424,6 +452,8 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       try {
         const cloud = await loadAdminDataFromFirestore(firebaseUser);
         const hasCloudData =
+          cloud.users.length > 0 ||
+          cloud.parents.length > 0 ||
           cloud.classes.length > 0 ||
           cloud.teachers.length > 0 ||
           cloud.students.length > 0 ||
@@ -452,7 +482,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
         setCloudLastSyncAt(new Date().toLocaleTimeString('id-ID'));
         setFeedback({
           type: 'ok',
-          text: `Data dari Firebase Firestore berhasil dipulihkan (${cloud.classes.length} kelas, ${cloud.teachers.length} guru, ${cloud.students.length} siswa, ${cloud.tasks.length} tugas). Akun baru hasil sinkronisasi cloud menggunakan kata sandi awal = NIP/NISN (atau +123456 jika kurang dari 6 karakter).`,
+          text: `Data dari Firebase Firestore berhasil dipulihkan (${cloud.classes.length} kelas, ${cloud.teachers.length} guru, ${cloud.students.length} siswa, ${cloud.parents.length} orang tua/wali, ${cloud.tasks.length} tugas). Seluruh akun Admin, Guru, Siswa, dan Orang Tua/Wali otomatis aktif & siap login dengan kata sandi masing-masing.`,
         });
         return true;
       } catch (err) {
@@ -475,7 +505,11 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
     setCloudSyncing(true);
     setCloudError(null);
     try {
-      const payload = buildSyncPayload(data);
+      const freshBundle = await apiRequest<{ users: UserAccount[]; parents: ParentRecord[] }>(
+        '/api/admin/cloud-bundle',
+      ).catch(() => cloudBundle);
+      setCloudBundle(freshBundle);
+      const payload = buildSyncPayload(data, freshBundle);
       const fp = computeAdminSyncFingerprint(payload);
       await syncAdminDataToFirestore(firebaseUser, payload);
       lastSyncedFingerprintRef.current = fp;
@@ -483,7 +517,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       setCloudLastSyncAt(new Date().toLocaleTimeString('id-ID'));
       setFeedback({
         type: 'ok',
-        text: 'Seluruh data Admin berhasil disimpan permanen ke Firebase Firestore.',
+        text: 'Seluruh data Admin (termasuk akun login Guru, Siswa, Orang Tua/Wali & tampilan) berhasil disimpan permanen ke Firebase Firestore.',
       });
     } catch (err) {
       const msg =
@@ -493,14 +527,114 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
     } finally {
       setCloudSyncing(false);
     }
-  }, [buildSyncPayload, data, firebaseUser]);
+  }, [buildSyncPayload, cloudBundle, data, firebaseUser]);
+
+  const handleDownloadDatabaseFile = useCallback(async () => {
+    if (downloadingDbFile) return;
+    setDownloadingDbFile(true);
+    setDbFileError(null);
+    setFeedback(null);
+    try {
+      const filename = `siakad-database-${formatSchoolYmd()}.json`;
+      await downloadAdminDatabaseBackup(filename);
+      setFeedback({
+        type: 'ok',
+        text: `File database lengkap (${filename}) berhasil diunduh ke laptop Anda, termasuk seluruh akun, data kelas/presensi, dan tampilan/foto web.`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengunduh file database.';
+      setDbFileError(msg);
+      setFeedback({ type: 'err', text: msg });
+    } finally {
+      setDownloadingDbFile(false);
+    }
+  }, [downloadingDbFile]);
+
+  const handleImportDatabaseFile = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+
+      setDbFileError(null);
+      setFeedback(null);
+      if (file.size === 0) {
+        setDbFileError('File database kosong.');
+        return;
+      }
+      if (file.size > 28 * 1024 * 1024) {
+        setDbFileError('Ukuran file database JSON maksimal 28 MB.');
+        return;
+      }
+
+      setImportingDbFile(true);
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        const hasValidShape =
+          parsed &&
+          typeof parsed === 'object' &&
+          !Array.isArray(parsed) &&
+          (Boolean(parsed.settings && typeof parsed.settings === 'object') ||
+            Array.isArray(parsed.users) ||
+            Array.isArray(parsed.classes) ||
+            Array.isArray(parsed.teachers) ||
+            Array.isArray(parsed.students));
+        if (!hasValidShape) {
+          throw new Error('Isi file JSON bukan format database SIAKAD yang valid.');
+        }
+
+        const res = await apiRequest<{
+          ok: boolean;
+          token?: string;
+          counts: {
+            classes: number;
+            teachers: number;
+            students: number;
+            parents?: number;
+            schedules?: number;
+            attendances: number;
+          };
+        }>('/api/admin/backup/restore', {
+          method: 'POST',
+          body: JSON.stringify({ backup: parsed }),
+        });
+
+        if (res.token) {
+          setAuthToken(res.token);
+        }
+        settingsHydratedRef.current = false;
+        lastSyncedFingerprintRef.current = '';
+        cloudHydratedRef.current = true;
+        setLogoFile(null);
+        setHeroBgFile(null);
+        setRoleBannerFiles({});
+        await refreshBranding();
+        await loadData({ syncForms: true });
+        const parentCount = res.counts.parents ?? 0;
+        const scheduleCount = res.counts.schedules ?? 0;
+        setFeedback({
+          type: 'ok',
+          text: `Database "${file.name}" berhasil dimuat (${res.counts.teachers} guru, ${parentCount} orang tua/wali, ${res.counts.students} siswa, ${res.counts.classes} kelas, ${scheduleCount} jadwal pelajaran, ${res.counts.attendances} presensi). Seluruh akun siap login & tampilan/logo/foto web otomatis disesuaikan.`,
+        });
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Gagal memuat file database JSON ke server.';
+        setDbFileError(msg);
+        setFeedback({ type: 'err', text: msg });
+      } finally {
+        setImportingDbFile(false);
+      }
+    },
+    [loadData, refreshBranding],
+  );
 
   // Auto-hydrate if server is fresh/empty, otherwise debounced auto-sync Admin changes to Firestore
   useEffect(() => {
     if (!firebaseReady || !firebaseUser || !data) return;
 
     let cancelled = false;
-    const payload = buildSyncPayload(data);
+    const payload = buildSyncPayload(data, cloudBundle);
     const fingerprint = computeAdminSyncFingerprint(payload);
 
     if (!cloudHydratedRef.current) {
@@ -574,7 +708,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [buildSyncPayload, data, firebaseReady, firebaseUser, handleManualCloudRestore]);
+  }, [buildSyncPayload, cloudBundle, data, firebaseReady, firebaseUser, handleManualCloudRestore]);
 
   async function handleSaveSettings(e: React.FormEvent) {
     e.preventDefault();
@@ -678,6 +812,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
 
   async function handleLogoFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) {
       setLogoFile(null);
       return;
@@ -695,6 +830,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
 
   async function handleHeroBgFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) {
       setHeroBgFile(null);
       return;
@@ -737,7 +873,10 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
 
   function applyHeroPhotoToRole(role: UserRole) {
     if (heroBgFile) {
-      setRoleBannerFile({ role, name: heroBgFile.name, base64: heroBgFile.base64 });
+      setRoleBannerFiles((prev) => ({
+        ...prev,
+        [role]: { name: heroBgFile.name, base64: heroBgFile.base64 },
+      }));
       setFeedback({
         type: 'ok',
         text: 'Foto Halaman Masuk disalin ke header peran ini. Klik Simpan Semua Tampilan untuk menerapkan.',
@@ -745,9 +884,12 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       return;
     }
     if (branding.heroBackgroundUrl && branding.heroBackgroundUrl !== 'none') {
-      if (roleBannerFile?.role === role) {
-        setRoleBannerFile(null);
-      }
+      setRoleBannerFiles((prev) => {
+        if (!prev[role]) return prev;
+        const copy = { ...prev };
+        delete copy[role];
+        return copy;
+      });
       updateRoleThemeField(role, 'bannerBackgroundUrl', branding.heroBackgroundUrl);
       setFeedback({
         type: 'ok',
@@ -758,6 +900,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
 
   function applyRolePhotoStyleToAll(sourceRole: UserRole) {
     const src = roleThemes[sourceRole];
+    const pendingUpload = roleBannerFiles[sourceRole];
     setRoleThemes((prev) => {
       const next = { ...prev };
       for (const r of ['siswa', 'guru', 'orang_tua', 'admin'] as const) {
@@ -776,6 +919,16 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       }
       return next;
     });
+    if (pendingUpload) {
+      setRoleBannerFiles({
+        siswa: pendingUpload,
+        guru: pendingUpload,
+        orang_tua: pendingUpload,
+        admin: pendingUpload,
+      });
+    } else {
+      setRoleBannerFiles({});
+    }
     setFeedback({
       type: 'ok',
       text: 'Warna tema dan pengaturan gaya foto disamakan ke semua peran. Klik Simpan Semua Tampilan untuk menyimpan.',
@@ -787,13 +940,21 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
     e: React.ChangeEvent<HTMLInputElement>,
   ) {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) {
-      setRoleBannerFile(null);
+      setRoleBannerFiles((prev) => {
+        const copy = { ...prev };
+        delete copy[role];
+        return copy;
+      });
       return;
     }
     try {
       const loaded = await readFileAsBase64(file, 2 * 1024 * 1024);
-      setRoleBannerFile({ role, name: loaded.name, base64: loaded.base64 });
+      setRoleBannerFiles((prev) => ({
+        ...prev,
+        [role]: { name: loaded.name, base64: loaded.base64 },
+      }));
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -808,9 +969,12 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
       [role]: { ...DEFAULT_ROLE_THEMES[role] },
     };
     setRoleThemes(resetTarget);
-    if (roleBannerFile?.role === role) {
-      setRoleBannerFile(null);
-    }
+    setRoleBannerFiles((prev) => {
+      if (!prev[role]) return prev;
+      const copy = { ...prev };
+      delete copy[role];
+      return copy;
+    });
     setSavingAppearance(true);
     setFeedback(null);
     try {
@@ -859,19 +1023,18 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
           useGradientHeroBackground: heroBgMode === 'gradient' && !heroBgFile,
           heroBannerStyle,
           roleThemes,
-          roleBannerTarget: roleBannerFile?.role,
-          roleBannerName: roleBannerFile?.name,
-          roleBannerBase64: roleBannerFile?.base64,
+          roleBannerUploads:
+            Object.keys(roleBannerFiles).length > 0 ? roleBannerFiles : undefined,
         }),
       });
       setLogoFile(null);
       setHeroBgFile(null);
-      setRoleBannerFile(null);
+      setRoleBannerFiles({});
       await refreshBranding();
       await loadData({ syncForms: true });
       setFeedback({
         type: 'ok',
-        text: 'Seluruh tampilan portal (Halaman Masuk, Guru, Siswa, Orang Tua/Wali, dan Admin) berhasil diperbarui.',
+        text: 'Seluruh tampilan portal (Halaman Masuk, Guru, Siswa, Orang Tua/Wali, dan Admin) berhasil diperbarui dan disimpan ke database.',
       });
     } catch (err) {
       setFeedback({
@@ -1529,6 +1692,15 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                 <div className="flex flex-wrap items-center gap-2.5">
                   <button
                     type="button"
+                    disabled={downloadingDbFile || importingDbFile}
+                    onClick={() => void handleDownloadDatabaseFile()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 rounded-md disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{downloadingDbFile ? 'Mengunduh...' : 'Unduh Database (.json)'}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setActiveTab('database')}
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 rounded-md"
                   >
@@ -1798,6 +1970,137 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                     </div>
                   </div>
                 </section>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  <section className="bg-white border-2 border-slate-300 rounded-lg p-6 space-y-4">
+                    <div>
+                      <h3 className="font-display font-semibold text-sm text-slate-900">
+                        1. Database File Laptop / Komputer (.json)
+                      </h3>
+                      <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                        Cadangkan seluruh isi database langsung ke laptop atau komputer Anda dalam 1 file <span className="font-mono">.json</span>. Saat dimasukkan kembali ke web ini, seluruh akun bisa langsung login tanpa error dan seluruh tampilan, logo, latar, serta foto tiap peran otomatis disesuaikan dengan isi database.
+                      </p>
+                      <div className="mt-3 grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
+                        <div className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-slate-700">
+                          Tampilan, Logo &amp; Foto Peran
+                        </div>
+                        <div className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-slate-700">
+                          Guru: <span className="font-mono font-semibold text-slate-900">{data.teachers.length}</span>
+                        </div>
+                        <div className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-slate-700">
+                          Orang Tua / Wali:{' '}
+                          <span className="font-mono font-semibold text-slate-900">
+                            {data.parents?.length ?? data.users.filter((u) => u.role === 'orang_tua').length}
+                          </span>
+                        </div>
+                        <div className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-slate-700">
+                          Siswa: <span className="font-mono font-semibold text-slate-900">{data.students.length}</span>
+                        </div>
+                        <div className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-slate-700">
+                          Kelas: <span className="font-mono font-semibold text-slate-900">{data.classes.length}</span>
+                        </div>
+                        <div className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-slate-700">
+                          Mapel &amp; Jadwal: <span className="font-mono font-semibold text-slate-900">{data.schedules.length}</span>
+                        </div>
+                      </div>
+                      {dbFileError && <p className="text-xs text-red-700 mt-2">{dbFileError}</p>}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        disabled={downloadingDbFile || importingDbFile}
+                        onClick={() => void handleDownloadDatabaseFile()}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white hover:opacity-90 disabled:opacity-50"
+                      >
+                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>{downloadingDbFile ? 'Mengunduh...' : 'Unduh File Database (.json)'}</span>
+                      </button>
+
+                      <label
+                        htmlFor="db-json-import"
+                        className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 cursor-pointer ${
+                          importingDbFile ? 'opacity-50 pointer-events-none' : ''
+                        }`}
+                      >
+                        <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>{importingDbFile ? 'Memuat Database...' : 'Masukkan File Database (.json)'}</span>
+                      </label>
+                      <input
+                        id="db-json-import"
+                        type="file"
+                        accept=".json,application/json"
+                        onChange={(e) => void handleImportDatabaseFile(e)}
+                        disabled={importingDbFile || downloadingDbFile}
+                        className="sr-only"
+                      />
+                    </div>
+                  </section>
+
+                  <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+                    <div>
+                      <h3 className="font-display font-semibold text-sm text-slate-900">
+                        2. Database Cloud Akun (Firebase Firestore)
+                      </h3>
+                      <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                        {firebaseUser
+                          ? `Terhubung sebagai ${firebaseUser.email}${cloudLastSyncAt ? ` · sinkron terakhir ${cloudLastSyncAt}` : ''}. Setiap editan Admin (data & tampilan) otomatis tersimpan ke server dan cloud akun Google Anda.`
+                          : 'Hubungkan akun Google Anda untuk menyimpan serta memulihkan seluruh data & tampilan web secara langsung di cloud Firebase Firestore lintas perangkat.'}
+                      </p>
+                      {cloudError && <p className="text-xs text-red-700 mt-1.5">{cloudError}</p>}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!firebaseUser ? (
+                        <button
+                          type="button"
+                          disabled={!firebaseReady || cloudSyncing}
+                          onClick={async () => {
+                            setCloudError(null);
+                            try {
+                              await signInWithGoogleForFirebase();
+                            } catch (err) {
+                              setCloudError(
+                                err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.',
+                              );
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white hover:opacity-90 disabled:opacity-50"
+                        >
+                          <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Masuk Akun Google (Firestore)</span>
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            disabled={cloudSyncing}
+                            onClick={() => void handleManualCloudPush()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white hover:opacity-90 disabled:opacity-50"
+                          >
+                            <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>{cloudSyncing ? 'Menyimpan...' : 'Simpan ke Firestore'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={cloudSyncing}
+                            onClick={() => void handleManualCloudRestore(false)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+                          >
+                            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Muat dari Firestore</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={cloudSyncing}
+                            onClick={() => void signOutFromFirebase()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50"
+                          >
+                            <span>Putuskan</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </section>
+                </div>
 
                 <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
                   <div className="p-5 border-b border-slate-200 space-y-4">
@@ -2369,73 +2672,6 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                     </div>
                   )}
                 </section>
-
-                <section className="bg-white border border-slate-200 rounded-lg p-6">
-                  <div className="flex flex-wrap items-center justify-between gap-4">
-                    <div className="text-xs text-slate-600">
-                      <h3 className="font-display font-semibold text-sm text-slate-900">
-                        Database Cloud (Firebase Firestore)
-                      </h3>
-                      <p className="mt-0.5">
-                        {firebaseUser
-                          ? `Terhubung sebagai ${firebaseUser.email}${cloudLastSyncAt ? ` · sinkron terakhir ${cloudLastSyncAt}` : ''}. Perubahan Admin tersimpan otomatis ke database server dan cloud Firestore tanpa cadangan di perangkat.`
-                          : 'Seluruh data tersimpan langsung di database server tanpa cadangan perangkat. Hubungkan akun Google bila ingin menyinkronkan database ini langsung ke cloud Firebase Firestore.'}
-                      </p>
-                      {cloudError && <p className="text-red-700 mt-1">{cloudError}</p>}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {!firebaseUser ? (
-                        <button
-                          type="button"
-                          disabled={!firebaseReady || cloudSyncing}
-                          onClick={async () => {
-                            setCloudError(null);
-                            try {
-                              await signInWithGoogleForFirebase();
-                            } catch (err) {
-                              setCloudError(
-                                err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.',
-                              );
-                            }
-                          }}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white hover:opacity-90 disabled:opacity-50"
-                        >
-                          <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>Hubungkan Firebase Firestore</span>
-                        </button>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            disabled={cloudSyncing}
-                            onClick={() => void handleManualCloudPush()}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-[var(--brand-primary,#0F2A4A)] text-white hover:opacity-90 disabled:opacity-50"
-                          >
-                            <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                            <span>{cloudSyncing ? 'Menyimpan...' : 'Simpan ke Firestore'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={cloudSyncing}
-                            onClick={() => void handleManualCloudRestore(false)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50"
-                          >
-                            <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                            <span>Muat dari Firestore</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={cloudSyncing}
-                            onClick={() => void signOutFromFirebase()}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50"
-                          >
-                            <span>Putuskan</span>
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                </section>
               </div>
             );
           })()}
@@ -2727,10 +2963,10 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
               { id: 'admin', label: 'Portal Admin' },
             ];
             const activeRoleTheme = appearanceScope !== 'global' ? roleThemes[appearanceScope] : null;
+            const activeRoleBannerFile =
+              appearanceScope !== 'global' ? roleBannerFiles[appearanceScope] : undefined;
             const activeRoleBannerPreview =
-              roleBannerFile && roleBannerFile.role === appearanceScope
-                ? roleBannerFile.base64
-                : activeRoleTheme?.bannerBackgroundUrl || '';
+              activeRoleBannerFile?.base64 || activeRoleTheme?.bannerBackgroundUrl || '';
             const previewPrimary =
               activeRoleTheme?.primaryColor || primaryColor || '#0F2A4A';
             const previewSidebar =
@@ -3483,14 +3719,17 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                                 Gunakan Foto Halaman Masuk
                               </button>
                             )}
-                            {(activeRoleBannerPreview || activeRoleTheme.bannerBackgroundUrl) && (
+                            {(activeRoleBannerPreview && activeRoleBannerPreview !== 'none') && (
                               <button
                                 type="button"
                                 onClick={() => {
-                                  if (roleBannerFile?.role === appearanceScope) {
-                                    setRoleBannerFile(null);
-                                  }
-                                  updateRoleThemeField(appearanceScope, 'bannerBackgroundUrl', '');
+                                  setRoleBannerFiles((prev) => {
+                                    if (!prev[appearanceScope]) return prev;
+                                    const copy = { ...prev };
+                                    delete copy[appearanceScope];
+                                    return copy;
+                                  });
+                                  updateRoleThemeField(appearanceScope, 'bannerBackgroundUrl', 'none');
                                 }}
                                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-300 rounded-md hover:bg-slate-50 text-slate-700"
                               >
@@ -3499,9 +3738,9 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                               </button>
                             )}
                           </div>
-                          {roleBannerFile?.role === appearanceScope && (
+                          {activeRoleBannerFile && (
                             <div className="mt-1.5 text-xs text-emerald-700 font-medium">
-                              Foto header siap disimpan: {roleBannerFile.name}
+                              Foto header siap disimpan: {activeRoleBannerFile.name}
                             </div>
                           )}
                         </div>
@@ -3712,7 +3951,7 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                                 heroBgFile?.base64 ||
                                 (branding.heroBackgroundUrl && branding.heroBackgroundUrl !== 'none'
                                   ? branding.heroBackgroundUrl
-                                  : '/src/assets/images/campus_portal_hero_1796636306839.jpg')
+                                  : defaultHeroCampusImg)
                               }
                               alt="Pratinjau Latar Belakang Banner"
                               className={`w-full ${globalPreviewVisuals.previewHeroHeightClass} ${globalPreviewVisuals.objectFitClass}`}
@@ -3737,13 +3976,15 @@ export function AdminWorkspace({ user, onLogout }: AdminWorkspaceProps) {
                             >
                               {heroHeadline || branding.heroHeadline}
                             </div>
-                            <p
-                              className={`text-[11px] mt-1 line-clamp-2 ${
-                                globalPreviewVisuals.isLightText ? 'text-slate-100' : 'text-slate-700'
-                              }`}
-                            >
-                              {heroDescription || branding.heroDescription}
-                            </p>
+                            {heroDescription.trim() && (
+                              <p
+                                className={`text-[11px] mt-1 line-clamp-2 ${
+                                  globalPreviewVisuals.isLightText ? 'text-slate-100' : 'text-slate-700'
+                                }`}
+                              >
+                                {heroDescription}
+                              </p>
+                            )}
                           </div>
                         </div>
                       ) : activeRoleTheme ? (
